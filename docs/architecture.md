@@ -183,13 +183,13 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；WAL 与恢复在第 3～5 步由 S3～S5 逐步接入，但顺序在此冻结。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；Consumer Offsets 与完整崩溃恢复在第 3～5 步由 S4～S5 逐步接入，但顺序在此冻结。
 
 ## 7. 错误模型
 
 - 内部错误使用 `errors.Is/As` 可判定的哨兵错误或类型化错误，并携带上下文（topic、partition、offset、file、position）。
 - 协议层错误映射为 [protocol.md](protocol.md) 中的状态码；未知内部错误统一返回 `INTERNAL_ERROR`，不回传堆栈或敏感路径。
-- 存储层错误区分：参数/配置错误、非法的持久化状态（损坏）、临时 IO 错误。**磁盘写入或 `fsync` 失败绝不能向 Producer/Consumer 返回成功。**
+- 存储层错误区分：参数/配置错误、非法的持久化状态（损坏）、临时 IO 错误。**磁盘写入或 `fsync` 失败绝不能向 Producer/Consumer 返回成功。** S3 中分区 WAL 写/刷盘失败后进入粘性失败状态（`ErrStorageFailed`），该批次及其后的写入均失败；Broker 以 `ErrStorageFailure` / `ErrMessageTooLarge` 暴露，协议层分别映射为 `STORAGE_ERROR` / `MESSAGE_TOO_LARGE`，不向客户端泄露内部路径。
 - 启动恢复遇到不可自动修复的损坏时**快速失败**（fail fast），日志给出可定位的文件与位置。
 
 ## 8. 可观测性
@@ -217,3 +217,10 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - `cmd/broker`：进程入口、信号处理、优雅关闭。
 
 后续阶段的实现必须与本文件及配套协议/存储/生命周期文档保持一致；若需变更，先更新文档并在 `design-decisions.md` 记录原因。
+
+## 11. S3 已落地范围
+
+- `internal/storage`：Log Record v1 二进制编解码与 CRC32C（Castagnoli）；Segment 文件与 6 位连续编号、按 `storage.segment_size` 滚动、创建前目录同步；稀疏索引 `.idx`（`GMQI`）写入、校验、查找与缺失/损坏时原子重建；每分区独立写 Actor（Channel 批量提交 + `sync`/`batch` 刷盘 + 粘性写失败语义）；按 Offset 的索引定位 + 顺序扫描读路径；打开既有分区时扫描校验全部记录与索引（clean open，尾部修复/kill -9 恢复属 S4）。
+- `internal/broker`：Partition 由内存日志替换为 `storage.PartitionLog`，`PublishMessage` 仅在该分区记录按策略落盘后成功；`Fetch` 从 WAL 读取且保留 S2 临时消费游标与长轮询语义；`Start` 打开既有分区 WAL，失败时关闭已打开分区；`Shutdown` 关闭各分区日志排空已接收请求、同步并关闭文件；存储错误映射到 `ErrStorageFailure` / `ErrMessageTooLarge`。
+- `internal/network`：协议错误映射补充 `MESSAGE_TOO_LARGE` 与 `STORAGE_ERROR`（后者不返回内部细节）。
+- `internal/config` / 依赖约束不变：未新增外部依赖（仅既有 `gopkg.in/yaml.v3`）。

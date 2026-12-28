@@ -128,7 +128,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 - `CONNECTED` 状态再次 `CONNECT` 不重置会话。
 - 连接断开（检测到 EOF/RST/写失败/空闲超时）后：立即释放该连接持有的全部分区所有权，并清除相关在途记录；未 ACK 消息由后续 Owner 重新拉取。
 
-> **S2 阶段性说明（临时语义，S3～S6 替换）**：S2 的分区日志保存在内存中；FETCH 不建立 Owner 与在途集合，而是按 `(Group, Topic, Partition)` 维护内存游标并在返回时自动推进（因此 ACK 对小于当前游标的 Offset 幂等返回，Offset ≥ 游标返回 `INVALID_ACK_OFFSET`）；NACK 返回 `NOT_IMPLEMENTED`。S3/S4 接入 WAL 与崩溃恢复，S5 替换为 Owner、In-flight 与持久化连续位点，S6 实现 NACK 重试与 DLQ。
+> **阶段性说明（S2 临时语义，尚未在 S5/S6 替换的部分）**：S3 已将分区日志替换为磁盘 WAL + Segment + 稀疏索引，重启后可读取已持久化历史消息（S3 仅 clean open，最后 Segment 合法不完整尾部的修复与 `kill -9` 恢复测试在 S4 实现）；发布/刷盘/读取失败返回 `STORAGE_ERROR`，单条消息超过 `max_message_size` 返回 `MESSAGE_TOO_LARGE`。FETCH 仍不建立 Owner 与在途集合，而是按 `(Group, Topic, Partition)` 维护进程内游标并在返回时自动推进（ACK 对小于当前游标的 Offset 幂等返回，Offset ≥ 游标返回 `INVALID_ACK_OFFSET`）；NACK 仍返回 `NOT_IMPLEMENTED`。S5 替换为 Owner、In-flight 与持久化连续位点，S6 实现 NACK 重试与 DLQ。
 
 ## 2. 命令体定义
 

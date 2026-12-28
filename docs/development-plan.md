@@ -138,7 +138,7 @@
 |---|---:|---:|---|---|
 | S1 骨架与规格冻结 | 1.5 | 1.5 | G1 | 已完成（通过） |
 | S2 TCP 与内存收发 | 2.5 | — | G2 | 已完成（通过） |
-| S3 WAL 存储引擎 | 3 | — | G3 | 未开始 |
+| S3 WAL 存储引擎 | 3 | — | G3 | 已完成（通过） |
 | S4 Recovery | 2.5 | — | G4 | 未开始 |
 | S5 ACK/位点/消费组 | 3 | — | G5 | 未开始 |
 | S6 Retry/DLQ | 2 | — | G6 | 未开始 |
@@ -164,6 +164,19 @@
   - 并发与资源：`TestConcurrent50Clients`（50 个并发 TCP 客户端发布/拉取、Offset 全局唯一连续）在 `go test -race ./...` 下通过；`TestShutdownReturnsGoroutinesToBaseline` 验证关闭后 Goroutine 数回到基线（±2）。
   - 其他可靠性用例：批量 PUBLISH 部分成功与边界（1024B 允许、超限/保留 Header 前缀/49 个 Header/重复 Header/超长 MessageID 拒绝）、`FETCH` 帧长预算与 `MaxBytes` 软上限、长轮询唤醒/超时、空闲超时断连、最大连接数限制、同 ClientID Fencing、长轮询期间优雅关闭、`gomqctl` 参数与端到端行为。
 - 阶段内临时语义（已写入 `protocol.md`，后续阶段替换）：分区日志仅内存（S3 替换 WAL，S4 接入恢复）；FETCH 按内存游标自动推进，无 Owner/在途集合/持久化位点（S5 替换）；NACK 返回 `NOT_IMPLEMENTED`（S6 实现）。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test ./...`、`go test -race ./...` 全部通过。
+
+### S3 / G3（2026-12-28，通过）
+
+- 实现范围：`internal/storage` 新增 Log Record v1 编解码（CRC32C/Castagnoli、空 Key、最大消息、截断与损坏分类）、Segment 滚动与 6 位连续编号、稀疏索引（`GMQI`）写入/校验/查找/原子重建、每 Partition 独立写 Actor（Channel 批量提交、`sync` 与 `batch` 组提交）、严格读路径（索引定位起点后顺序扫描并验证 CRC/Offset 连续）、粘性写失败语义；`internal/broker` 用磁盘 WAL 替换 S2 内存分区日志，Broker 启动打开既有分区日志、关闭排空并同步关闭文件，消息指纹/时间戳/Headers 与磁盘记录格式保持一致；`internal/network` 补充 `MESSAGE_TOO_LARGE` 与 `STORAGE_ERROR` 映射（不泄露内部路径）；`internal/storage/metadata.go` 包注释与阶段说明同步。
+- G3 验收证据：
+  - 重启后读出全部历史：`TestSegmentRollingSparseIndexAndRestart`（写入 30 条后关闭并重开，磁盘恢复 8 个 Segment 元数据与全部消息，追加 Offset 30 连续）、`TestBrokerRestartReadsPersistedHistory`（Broker 发布 3 条消息关闭重启后按 Offset 0..2 读出相同 ID/Key/Value/Headers/时间戳并继续分配 Offset 3）、`TestBrokerPersistsAcrossSegmentRolling`（40 条 250B 消息跨越多个 5KiB Segment，重启后全部读回且每段大小不超过上限）。
+  - Segment 滚动与稀疏索引：30 条 100 字节记录写入 400 字节 Segment 产生 8 个连续编号段，验证每段大小、Base/Last Offset、RecordCount 与 `.log` 大小一致，`.idx` 首条为 `(BaseOffset, 0)` 且条目数少于记录数（稀疏）；通过索引定位跨段读取 Offset 19/27/29 与预算软上限；`TestSparseIndexRebuildOnOpen` 覆盖索引缺失、乱码、错误位置映射、尾部撕裂四类损坏在打开时按日志重建为规范索引。
+  - 损坏记录 CRC 识别与启动失败：`TestRecordDecodeDetectsCorruption`（值字节/CRC 翻转命中 `ErrCRCMismatch`，Magic/Version/Flags/Length 越界命中 `ErrCorruptRecord`）、`TestOpenFailsOnCorruptedStorage`（Segment 内 CRC 错、坏 Magic、尾部截断、Offset 跳号、Segment 缺号、非法文件名均启动失败并包含段文件与字节位置）。
+  - 单测边界：`TestRecordRoundTrip`（空 Key/空 Value、最大 64 个 Header、最大 MessageID 256B）、`TestRecordMaxMessageBoundary`（载荷恰好 `max_message_size` 可解码，超出被拒）、`TestRecordTruncatedEveryPrefix`（每个前缀长度均判定 `ErrIncompleteRecord`）、`TestReadRecordStream`（多记录流、截断前缀/正文、流中坏 Magic）。
+  - 失败注入与刷盘策略：`TestWALWriteFailureIsSticky`（日志写入失败不推进高水位、不返回成功、后续写入粘性失败且不触碰日志）、`TestSyncFailureDoesNotAckAppend`（`fsync` 失败同样不确认并粘性失败）、`TestSegmentCreationSyncFailureCleansUpFiles`（目录/索引头同步失败清理新建文件且重启空分区可用）、`TestIndexWriteFailureIsSticky`；`TestSyncAndBatchGroupCommitPolicies` 验证 `sync` 每请求一次日志 fsync、`batch` 满批仅一次组提交 fsync、单请求等待 `storage.flush_interval` 后刷盘；`TestConcurrentAppendAndRead` 在并发写入与持续读取下 Offset 连续且无数据竞争。
+  - 协议映射与兼容：`TestStatusForStorageErrors` 验证 `ErrStorageFailure → STORAGE_ERROR`、`ErrMessageTooLarge → MESSAGE_TOO_LARGE`；S2 全部网络/客户端/CLI 测试继续通过。
+- 实现语义补充（已写入 `storage.md` / `architecture.md` / `protocol.md`）：`batch` 策略下由每分区单写 Actor 按 `producer.batch_size` 或 `storage.flush_interval` 组提交，满批可立即提交，单请求等待至多 `flush_interval` 后刷盘；滚动时先同步关闭旧 Segment 的 `.log` 与 `.idx`，再创建新 Segment、同步目录并写入首条记录；写入/刷盘失败后分区进入粘性失败状态，该批及后续请求均失败且不推进高水位，失败批次不对外可见。S3 打开既有分区为 clean open（扫描校验全部记录、连续 Offset 与索引并重建损坏索引），最后 Segment 合法不完整尾部截断、`kill -9` 恢复与中间损坏区分在 S4 实现；FETCH 进程内自动推进游标与 NACK `NOT_IMPLEMENTED` 临时语义保留至 S5/S6。
 - 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test ./...`、`go test -race ./...` 全部通过。
 
 ## 8. 仓库与提交约定

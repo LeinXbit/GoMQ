@@ -1,6 +1,6 @@
 # GoMQ 存储引擎设计
 
-> 状态：v1.0 基线（S1 冻结）
+> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现）
 > 关联：[architecture.md](architecture.md) · [protocol.md](protocol.md) · [message-lifecycle.md](message-lifecycle.md)
 
 存储引擎是 GoMQ 的核心：消息先追加写入磁盘日志，再对外返回持久化确认；内存中的 Topic 注册表、Offset、消费位点都必须能够从磁盘重建。**WAL 是唯一事实来源。**
@@ -135,7 +135,8 @@ Entry（16 字节）: Offset u64 | Position u64      # 重复 N 次
 - `broker.max_message_size`、`storage.segment_size`、`storage.flush_interval` 的合法值由配置校验保证。
 - 只有写入字节完整落到文件且完成对应刷盘（`sync` 每条；`batch` 对应批次）后，才可向 Producer 返回成功。
 - `async` 策略在 v1.0 不实现；配置为 `async` 时启动校验失败并提示 v1.0 仅支持 `sync` 和 `batch`。
-- `fsync` 失败时：不得返回成功；该 Partition 标记写失败并返回 `STORAGE_ERROR`，后续写入行为见 S3 实现与测试（不得假装成功或吞掉错误）。
+- `fsync` 或写入失败时：不得返回成功；该 Partition 立即进入粘性写失败状态（`ErrStorageFailed`），失败批次不推进高水位、不对外可见；该批及后续所有写入立即返回错误，协议层映射为 `STORAGE_ERROR`（`MESSAGE_TOO_LARGE` 单独映射，不暴露内部路径）。失败分区不再接受写入，需要重启并走恢复流程（S4 完善尾部修复/恢复语义）。
+- Segment 滚动时先对旧 Segment 的 `.log` 与 `.idx` 执行 `fsync` 并关闭文件，再创建新 Segment、同步所在目录并切换写入目标；批次跨滚动时，旧段在切换前已落盘，最终活跃段在该批次返回前完成 `fsync`。
 - Segment 滚动、文件创建后必须保证目录项持久化（`fsync` 所在目录，Windows 除外）。
 
 ## 7. 恢复流程（Recovery）
@@ -233,9 +234,13 @@ Broker Ready
 4. 日志中不出现“中间有洞”的数据：截断只发生在最后一个 Segment 的末尾。
 5. 索引、内存高水位、Topic 列表都是可重建数据；与 WAL/元数据不一致时以 WAL 与 `topics.json` 为准重建或失败退出。
 
-## 10. 后续阶段占位
+## 10. 实现进度与阶段占位
 
-- S3：实现记录编解码、WAL、Segment、稀疏索引、`sync`/`batch` 刷盘、Partition Writer。
-- S4：实现完整 Recovery 流程、`kill -9` 崩溃恢复测试、中间损坏/尾部不完整的故障注入。
+- S3 已实现（`internal/storage`）：
+  - `record.go`：Log Record v1 编解码与 CRC32C，空 Key、最大消息、Header 校验、截断记录区分（`ErrIncompleteRecord`）与损坏识别（`ErrCorruptRecord` / `ErrCRCMismatch`）。
+  - `segment.go` / `index.go`：6 位编号 Segment 扫描与连续性校验、稀疏索引格式（`GMQI`）、打开时索引校验（头部、单调性、位置范围、位置处记录 Offset 一致性）与缺失/损坏/不一致时的原子重建、查找时容忍索引尾部不完整。
+  - `wal.go`：每 Partition 独立写 Actor（Channel 接收请求）、`sync` 每请求刷盘与 `batch` 组提交（达到 `producer.batch_size` 或等待 `storage.flush_interval` 后统一刷盘一次）、Segment 滚动、严格读路径（稀疏索引定位起始 Segment/位置后顺序扫描并校验 CRC 与 Offset 连续）、粘性写失败语义、`Close` 排空已接收请求并同步/关闭文件。
+  - S3 启动打开既有分区时扫描并校验全部记录与索引（clean open）；最后 Segment 合法不完整尾部的自动截断与 `kill -9` 恢复测试在 S4 实现，S3 遇到截断或损坏直接启动失败。
+- S4：完整 Recovery 流程、合法不完整尾部截断、`kill -9` 崩溃恢复测试、中间损坏/尾部不完整的故障注入。
 - S5：实现 `offsets.log` 写入与恢复。
 - S6：DLQ 复用普通 Topic 日志与记录格式（带 DLQ 元数据 Header，见消息生命周期文档）。
