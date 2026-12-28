@@ -1,0 +1,120 @@
+# GoMQ v1.0 开发计划（进度驱动压缩版）
+
+> 原则：**按进度门禁推进，不按自然周等待。** 当前阶段验收通过，下一天直接进入下一阶段；未通过则不进入下一阶段。
+> 工作假设：每天 12 小时有效开发，每周 6 个开发日、休 1 天；计划单位是"开发日"而不是星期。
+
+## 1. 目标与范围冻结
+
+**v1.0 交付目标**：单节点 GoMQ Broker —— 基于 Go 的轻量级消息中间件，支持 TCP 自定义协议、Topic/Partition、WAL 持久化与崩溃恢复、Pull Consumer、Consumer Group（静态分配）、连续 ACK 位点、At-least-once 投递、Retry/DLQ、Prometheus 指标、HTTP 管理接口、Docker 部署、自动化测试与可复现 Benchmark。
+
+**v1.0 明确不做**（冻结，不因时间富余而扩张）：
+
+- 多节点集群、Raft、跨节点复制、多副本容灾、故障转移
+- Exactly-once、事务消息
+- 动态 Rebalance、延迟消息、消息压缩
+- 消费者认证与授权、Web 管理控制台、Grafana 看板（仅暴露 Prometheus `/metrics`）
+- 数据保留自动清理（v1.0 文档写明磁盘增长与手工清理方式）
+
+**技术栈冻结**（不引入额外技术栈）：
+
+| 类别 | 选型 | 说明 |
+|---|---|---|
+| 语言 | Go（标准库优先） | `net`、`bufio`、`encoding/binary`、`io`、`os`、`sync`、`context`、`flag`、`log/slog`、`net/http`、`testing` |
+| 数据面协议 | TCP + 自定义长度前缀二进制帧 | 不引入 RPC/Protobuf 框架 |
+| 控制面 | HTTP REST（标准库 `net/http`） | 不使用 gin 等 Web 框架 |
+| 配置 | YAML | 唯一 YAML 依赖：`gopkg.in/yaml.v3`；支持环境变量/启动参数覆盖与校验 |
+| 日志 | `log/slog` | 不使用 zap/logrus |
+| 存储 | 自研 WAL + Segment + Sparse Index | 不引入数据库、消息队列客户端或存储引擎 |
+| 监控 | `github.com/prometheus/client_golang` | 仅此一个监控依赖 |
+| 测试 | 标准库 `testing`、`go test -race`、`go test -bench`、pprof | 不引入第三方测试框架 |
+| 部署/CI | Docker、GitHub Actions | 不引入 K8s、Helm |
+
+> 外部依赖只允许两个：`gopkg.in/yaml.v3` 与 `github.com/prometheus/client_golang`。新增任何依赖都视为违反范围冻结。
+
+## 2. 进度驱动规则
+
+1. **门禁制**：每个阶段有唯一硬门禁（见下表 G1～G8），门禁不过不进下一阶段。
+2. **提前完成即提前推进**：门禁通过当天/次日上午直接开始下一阶段，不为凑周期而打磨。
+3. **延期处理**：单阶段超预算 1 个开发日，立即启用第 5 节降级预案；不得用延长总工期掩盖延期。
+4. **主干始终可运行**：每个阶段结束提交到 `main` 并打阶段标签（`stage-1` … `stage-8`），`go build ./... && go test ./...` 必须通过。
+5. **卡住止损**：同一问题 2 小时无明确进展，写下假设、降级方案或查资料，禁止无效硬耗。
+6. **进度看板**：以"已通过门禁数 / 8"与"实际消耗开发日 / 预算"双指标跟踪，每阶段结束更新本文件的状态列。
+
+## 3. 阶段、预算与门禁
+
+总预算：**22 个开发日完成 v1.0 + 2 个缓冲日 = 24 个开发日（约 4 周，按每周 6 个开发日）**；硬上限 5 周。
+
+| 阶段 | 预算 | 核心工作 | 硬门禁（必须全部满足） |
+|---|---|---|---|
+| S1 骨架与规格冻结 | 1.5 天 | Go Module、目录结构、YAML+env+flag 配置与校验、slog、Broker 生命周期（Start/优雅 Shutdown）、领域模型 Message/Topic/Partition、错误模型、测试骨架；**冻结**帧格式、记录格式、磁盘布局、offsets 格式 | **G1**：Broker 可启动并在收到退出信号后刷盘关闭；非法配置启动即失败且报错明确；`go vet`、`go test ./...` 通过 |
+| S2 TCP 协议与内存收发 | 2.5 天 | 帧编解码（Magic/Version/FrameLen/RequestID/Command/Payload/CRC）、粘包拆包、最大帧限制、非法帧处理、超时与连接关闭；CONNECT/PUBLISH/FETCH/ACK/HEARTBEAT/PING/ERROR；内存 Partition Log、按 Key 路由、Pull 语义；最小 Go 客户端 SDK | **G2（Demo 1）**：两个独立客户端经 TCP 完成发布与拉取；半包、畸形帧、超大帧下 Broker 不崩溃；50 并发连接下 `go test -race` 通过；关闭后 Goroutine 数回到基线 |
+| S3 WAL 存储引擎 | 3 天 | 二进制记录编解码（含 CRC32）、WAL 追加写、Segment 按大小滚动、**稀疏索引（Offset → File Position）**、每 Partition 独立写入单元（Channel 批量提交）、Sync 与 Batch Sync 刷盘策略、Segment 元数据 | **G3**：重启后可从磁盘读出全部历史消息；写满后正确滚动并可通过索引定位；损坏记录能被 CRC 发现；覆盖空 Key、最大消息、截断记录的单测通过 |
+| S4 Recovery 与崩溃一致性 | 2.5 天 | 启动恢复流程：加载元数据 → 扫描 Segment → 校验记录 → 修复合法的不完整尾部 → 必要时重建索引 → 恢复 offsets；区分尾部不完整与中间损坏；元数据原子写入（临时文件 + rename + fsync） | **G4（Demo 2）**：写入过程中随机时刻 `kill -9` 连续 20 轮，重启后所有已确认消息可读且零丢失；不完整尾部自动截断；中间损坏明确拒绝启动并指出位置；输出恢复耗时记录 |
+| S5 ACK、位点与 Consumer Group | 3 天 | ACK 状态跟踪（位图/区间）、乱序 ACK 下的连续提交位点、组进度持久化（offsets 日志 + 恢复）、Consumer Group 静态 Partition 分配、组间进度隔离、未 ACK 消息在消费者断开/重启后重投、Fetch 长轮询与在途上限 | **G5**：构造 ACK=1✓2✓3✗4✓5✓ 时提交位点停在 2；两个 Group 独立消费同一 Topic 互不影响；消费者断开后未 ACK 消息可被重投；Broker 重启后 offsets 正确恢复 |
+| S6 Retry 与 DLQ | 2 天 | 消费失败上报、每分区顺序重试（最大 3 次、指数退避、最大退避可配）、超限转 DLQ 独立 Topic、DLQ 消息携带原 Topic/Partition/Offset/错误原因/重试次数、未 ACK 重投与重试的衔接 | **G6（Demo 3）**：毒消息重试 3 次后进入 DLQ 且元数据完整；正常消息顺序不被打乱；重启后未确认消息重新投递；阻塞式重试的取舍写入设计文档 |
+| S7 并发、故障注入与性能修正 | 2.5 天 | 100 并发 Producer、多 Consumer 同时消费、并发发送与 ACK、Topic 并发访问、关闭时在途请求排空；Goroutine 泄漏检查；**6 类故障注入**（发送中断开、消费中退出、Broker 异常退出、日志尾部不完整、ACK 丢失、磁盘写失败）；pprof（CPU/Heap/Block/Mutex）定位并修复 | **G7**：`go test -race ./...` 全绿；无 Goroutine 泄漏；6 类故障注入全部通过并写入 `docs/testing.md`；至少完成 1 次 pprof 定位与优化记录 |
+| S8 可观测性、部署与发布 | 3 天 | Prometheus 核心指标与 `/metrics`；HTTP 管理 API（health/brokers/topics/consumers/metrics）；多阶段 Dockerfile 与 docker-compose；GitHub Actions（vet + test -race + build）；Benchmark 套件（内存、Sync、Batch Sync；吞吐/P50/P95/P99/CPU/内存/Goroutine/磁盘，注明硬件）；README（英文技术风）、architecture/protocol/storage/design-decisions/testing/benchmark 文档、CHANGELOG、v1.0.0 Release | **G8**：`docker compose up` 后 Broker 可启动、客户端可收发；Benchmark 一键脚本可复现；CI 绿；总纲 24 项验收清单全部勾选；打 `v1.0.0` 标签并发布 |
+
+**24 项验收清单与阶段映射**：
+
+- 核心功能：Producer（S2）、Consumer（S2）、Topic/Partition（S2）、Consumer Group（S5）、ACK 与 Offset Commit（S5）、Retry 与 DLQ（S6）
+- 底层能力：TCP 自定义协议（S2）、Goroutine 并发（S2/S7）、WAL（S3）、Segment 与 Index（S3）、崩溃恢复（S4）、批量读写（S3/S6）
+- 工程质量：单元与集成测试（全程）、Race 检测（S7）、故障恢复测试（S4/S7）、Benchmark 报告（S8）、Prometheus 指标（S8）、Docker 部署（S8）
+- 项目交付：README（S8）、架构设计（S8）、协议文档（S8）、存储设计（S8）、GitHub Actions（S8）、v1.0 Release（S8）
+
+## 4. 压缩后的日历参考
+
+| 开发日 | 内容 |
+|---|---|
+| D1 | S1（规格冻结、骨架、配置、日志、生命周期） |
+| D2 | S1 收尾 + G1；开始 S2 帧协议 |
+| D3–D4 | S2 收发闭环、客户端 SDK、Demo 1、G2 |
+| D5–D7 | S3 记录编码、WAL、Segment、稀疏索引、G3 |
+| D8–D10 | S4 恢复流程、原子元数据、`kill -9` 测试、G4 |
+| D11–D13 | S5 ACK 状态、连续位点、消费组、重投、G5 |
+| D14–D15 | S6 重试、退避、DLQ、Demo 3、G6 |
+| D16–D18 | S7 并发、race、泄漏、故障注入、pprof、修复、G7 |
+| D19–D21 | S8 指标、HTTP API、Docker、CI、Benchmark、文档、G8、`v1.0.0` |
+| D22–D24 | 缓冲日：只用于修复 G4～G7 暴露的问题与发布收尾 |
+
+## 5. 降级预案（按顺序启用，只砍外围不砍正确性）
+
+当任一阶段超出预算 1 个开发日时，按以下顺序降级：
+
+1. S8：缩减 HTTP 管理接口至 `health` / `topics` / `consumers` / `metrics`；Grafana 看板保持不做；文档合并精简，但架构、协议、存储、设计取舍四份必须保留。
+2. S6：DLQ 元数据与重试计数保留，重试退避简化为分区内顺序 sleep；不引入全局延迟调度器。
+3. S2：客户端 SDK 只保留同步 Send/Poll/Ack，批量与异步放到 v1.5。
+4. S8：Benchmark 保留内存 / Sync / Batch Sync 三组核心数据，扩展场景后置。
+
+**任何情况下不可削减**：S3 稀疏索引与 CRC、S4 崩溃恢复与 `kill -9` 测试、S5 乱序 ACK 连续位点与组间隔离、S7 race 检测与故障注入、可复现 Benchmark 数据、核心设计文档。
+
+## 6. 已知陷阱（实现前先看）
+
+- Write 成功 ≠ 持久化：必须正确使用 `File.Sync()`，Segment 创建与滚动时同步元数据。
+- 不能按最大 ACK 推进提交位点：必须维护连续水位，否则未确认消息会被跳过。
+- 不能把中间损坏的日志段简单截断后继续使用：尾部不完整可修复，中间损坏应明确失败或隔离。
+- 重试不能跳过原消息提交后续 Offset：顺序消费下采用分区内阻塞重试并写明吞吐取舍。
+- 优雅关闭顺序：停止接收新请求 → 排空在途请求 → 刷盘 → 提交 offsets → 退出。
+- 高频路径禁止逐条 INFO 日志；日志字段保留 timestamp/level/component/topic/partition/offset/request_id/error。
+- offsets 与元数据必须原子更新（临时文件 + rename + fsync 目录），否则恢复只在正常关闭下成立。
+
+## 7. 状态跟踪
+
+| 阶段 | 预算（开发日） | 实际（开发日） | 门禁 | 状态 |
+|---|---:|---:|---|---|
+| S1 骨架与规格冻结 | 1.5 | — | G1 | 未开始 |
+| S2 TCP 与内存收发 | 2.5 | — | G2 | 未开始 |
+| S3 WAL 存储引擎 | 3 | — | G3 | 未开始 |
+| S4 Recovery | 2.5 | — | G4 | 未开始 |
+| S5 ACK/位点/消费组 | 3 | — | G5 | 未开始 |
+| S6 Retry/DLQ | 2 | — | G6 | 未开始 |
+| S7 并发与可靠性 | 2.5 | — | G7 | 未开始 |
+| S8 可观测性与交付 | 3 | — | G8 | 未开始 |
+| 缓冲 | 2 | — | — | — |
+
+## 8. 仓库与提交约定
+
+- 主干分支：`main`，远程 `origin` → `https://github.com/LeinXbit/GoMQ.git`
+- 每个阶段至少一次可运行提交，信息格式：`feat(stage-N): <summary>`；修复：`fix(...)`；文档：`docs(...)`；测试：`test(...)`
+- 每阶段结束打标签：`stage-1` … `stage-8`；最终发布打 `v1.0.0`
+- README 与文档不写入本机绝对路径、密钥或内部开发过程信息
