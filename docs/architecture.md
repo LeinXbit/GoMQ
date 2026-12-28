@@ -171,7 +171,7 @@ New ──Start()──▶ Starting ──成功──▶ Running ──Shutdown
 New ──Shutdown()──────────────────────────────────────────────────────────┘
 ```
 
-- `Start`：创建必要目录 → 加载 Topic 元数据 → 校验/恢复各分区 WAL 与索引 → 恢复 Consumer Offsets → 启动网络监听（S2 起）→ 进入 `Running`。
+- `Start`：创建必要目录 → 加载 Topic 元数据 → 校验/恢复各分区 WAL 与索引 → 恢复 Consumer Offsets → 进入 `Running`。S2 起网络监听由进程入口在 Broker 进入 `Running` 后创建并启动 `network.Server`，Broker 本身不直接持有 Listener；关闭时先 `Server.Shutdown` 停止接收连接并关闭现有连接，再 `Broker.Shutdown`。
 - 启动任一步骤失败：不进入 `Running`，返回带上下文的错误，进程以非零码退出。
 
 ### 6.2 优雅关闭顺序
@@ -183,7 +183,7 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；第 3～5 步在 S2～S5 逐步接入，但顺序在此冻结。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；WAL 与恢复在第 3～5 步由 S3～S5 逐步接入，但顺序在此冻结。
 
 ## 7. 错误模型
 

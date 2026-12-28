@@ -137,7 +137,7 @@
 | 阶段 | 预算（开发日） | 实际（开发日） | 门禁 | 状态 |
 |---|---:|---:|---|---|
 | S1 骨架与规格冻结 | 1.5 | 1.5 | G1 | 已完成（通过） |
-| S2 TCP 与内存收发 | 2.5 | — | G2 | 未开始 |
+| S2 TCP 与内存收发 | 2.5 | — | G2 | 已完成（通过） |
 | S3 WAL 存储引擎 | 3 | — | G3 | 未开始 |
 | S4 Recovery | 2.5 | — | G4 | 未开始 |
 | S5 ACK/位点/消费组 | 3 | — | G5 | 未开始 |
@@ -154,6 +154,17 @@
 - 实现：`internal/config`（默认值、YAML 严格解析、`GOMQ_*` 环境变量、启动参数、聚合校验）、`internal/observability`（slog text/json）、`internal/model`、`internal/storage`（`meta/topics.json` 原子写入与校验）、`internal/broker`（生命周期状态机、CreateTopic、重启恢复）、`cmd/broker`（信号处理、优雅关闭）。
 - 验证：`gofmt -l .` 无输出；`go vet ./...` 通过；`go test ./...` 全部通过；`go test -race ./...` 全部通过；`go build ./...` 通过。
 - 行为验收：Broker 可启动并在收到退出信号后关闭（日志含 started/stopping/stopped）；非法配置或未知 YAML 字段启动失败并返回明确字段路径；Topic 可创建、元数据写入 `meta/topics.json`、目录按 `partition-<id>` 创建、重启后恢复；非法/重复 Topic 与取消 Context 被拒绝；元数据损坏时启动失败并置为 stopped。
+
+### S2 / G2（2026-12-28，通过）
+
+- 实现范围：`pkg/protocol`（18 字节帧头 + CRC32C、命令体编解码、状态码 0～21、严格尾随字节校验）、`internal/broker`（内存 Partition Log、FNV-1a/轮询路由、长轮询通知、S2 临时消费游标）、`internal/network`（`Server` 生命周期、最大连接数、CONNECT/Fencing、读写超时、畸形帧处理、批量 PUBLISH 逐条状态、FETCH/ACK/HEARTBEAT/PING/ERROR、NACK 返回 `NOT_IMPLEMENTED`）、`pkg/client`（同步 Go SDK：Dial/Ping/Heartbeat/Publish/Fetch/Ack/Close）、`cmd/gomqctl`（ping/publish/fetch CLI）、`cmd/broker`（Broker 启动后启动 TCP 服务，退出时先关闭 Server 再关闭 Broker）。
+- G2 验收证据：
+  - Demo 1：`TestDemo1TwoIndependentClients`（Producer 与 Consumer 两个独立 TCP 客户端完成发布/拉取/ACK）与 `TestPingPublishFetchEndToEnd`（`gomqctl` 独立进程路径）通过。
+  - 半包/粘包/畸形帧/超大帧：`TestHalfPacketStickyFramesAndAbruptClose`、`TestMalformedFramesCloseConnectionWithoutCrashingBroker`（非法 Magic、未知版本、非法帧类型、CRC 错误、超大帧、客户端发送 Response 帧、半帧断开）后服务仍可正常发布与消费。
+  - 并发与资源：`TestConcurrent50Clients`（50 个并发 TCP 客户端发布/拉取、Offset 全局唯一连续）在 `go test -race ./...` 下通过；`TestShutdownReturnsGoroutinesToBaseline` 验证关闭后 Goroutine 数回到基线（±2）。
+  - 其他可靠性用例：批量 PUBLISH 部分成功与边界（1024B 允许、超限/保留 Header 前缀/49 个 Header/重复 Header/超长 MessageID 拒绝）、`FETCH` 帧长预算与 `MaxBytes` 软上限、长轮询唤醒/超时、空闲超时断连、最大连接数限制、同 ClientID Fencing、长轮询期间优雅关闭、`gomqctl` 参数与端到端行为。
+- 阶段内临时语义（已写入 `protocol.md`，后续阶段替换）：分区日志仅内存（S3 替换 WAL，S4 接入恢复）；FETCH 按内存游标自动推进，无 Owner/在途集合/持久化位点（S5 替换）；NACK 返回 `NOT_IMPLEMENTED`（S6 实现）。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test ./...`、`go test -race ./...` 全部通过。
 
 ## 8. 仓库与提交约定
 

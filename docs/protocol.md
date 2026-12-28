@@ -103,6 +103,7 @@ GoMQ 采用**双平面**通信：
 | 18 | INTERNAL_ERROR | Broker 内部错误 |
 | 19 | TIMEOUT | 操作超时 |
 | 20 | NOT_RUNNING | Broker 未处于运行状态 |
+| 21 | NOT_IMPLEMENTED | 命令/能力在当前阶段尚未实现（S2 中 NACK 返回此状态） |
 
 ### 1.6 帧解析与错误处理
 
@@ -126,6 +127,8 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 - 重复 `CONNECT` 返回 `ALREADY_CONNECTED`。
 - `CONNECTED` 状态再次 `CONNECT` 不重置会话。
 - 连接断开（检测到 EOF/RST/写失败/空闲超时）后：立即释放该连接持有的全部分区所有权，并清除相关在途记录；未 ACK 消息由后续 Owner 重新拉取。
+
+> **S2 阶段性说明（临时语义，S3～S6 替换）**：S2 的分区日志保存在内存中；FETCH 不建立 Owner 与在途集合，而是按 `(Group, Topic, Partition)` 维护内存游标并在返回时自动推进（因此 ACK 对小于当前游标的 Offset 幂等返回，Offset ≥ 游标返回 `INVALID_ACK_OFFSET`）；NACK 返回 `NOT_IMPLEMENTED`。S3/S4 接入 WAL 与崩溃恢复，S5 替换为 Owner、In-flight 与持久化连续位点，S6 实现 NACK 重试与 DLQ。
 
 ## 2. 命令体定义
 
