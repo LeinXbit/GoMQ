@@ -2,6 +2,7 @@ package broker
 
 import (
 	"fmt"
+	"sync/atomic"
 
 	"github.com/LeinXbit/GoMQ/internal/model"
 )
@@ -41,6 +42,7 @@ type Topic struct {
 	model.Topic
 	partitions []*Partition
 	byID       map[int32]*Partition
+	rr         atomic.Uint32
 }
 
 func newTopic(meta model.Topic) *Topic {
@@ -48,7 +50,7 @@ func newTopic(meta model.Topic) *Topic {
 	parts := make([]*Partition, 0, count)
 	byID := make(map[int32]*Partition, count)
 	for id := 0; id < count; id++ {
-		p := &Partition{Topic: meta.Name, ID: int32(id)}
+		p := newPartition(meta.Name, int32(id))
 		parts = append(parts, p)
 		byID[p.ID] = p
 	}
@@ -68,8 +70,5 @@ func (t *Topic) Partitions() []*Partition {
 	return out
 }
 
-// Partition is the runtime representation of one partition.
-type Partition struct {
-	Topic string
-	ID    int32
-}
+// NumPartitions returns the number of partitions in this topic.
+func (t *Topic) NumPartitions() int { return len(t.partitions) }

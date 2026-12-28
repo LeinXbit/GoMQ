@@ -13,4 +13,8 @@ var (
 	ErrTopicNotFound = errors.New("topic not found")
 	// ErrPartitionNotFound indicates the requested partition does not exist.
 	ErrPartitionNotFound = errors.New("partition not found")
+	// ErrInvalidPartition indicates an out-of-range or otherwise invalid partition ID.
+	ErrInvalidPartition = errors.New("invalid partition")
+	// ErrInvalidAckOffset indicates an ACK offset that is not currently valid.
+	ErrInvalidAckOffset = errors.New("invalid ack offset")
 )
