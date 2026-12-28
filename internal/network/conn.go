@@ -365,6 +365,9 @@ func (c *conn) handleFetch(f *protocol.Frame) (*protocol.Frame, bool) {
 		if status == protocol.StatusInternalError {
 			msg = "internal error"
 			c.srv.log.Error("fetch failed", "topic", req.Topic, "partition", req.Partition, "error", err)
+		} else if status == protocol.StatusStorageError {
+			msg = "storage unavailable"
+			c.srv.log.Error("fetch failed", "topic", req.Topic, "partition", req.Partition, "error", err)
 		}
 		return protocol.NewResponse(f, errEnvelope(status, msg)), false
 	}
@@ -450,6 +453,10 @@ func statusForError(err error) protocol.Status {
 		return protocol.StatusInvalidPartition
 	case errors.Is(err, broker.ErrInvalidAckOffset):
 		return protocol.StatusInvalidAckOffset
+	case errors.Is(err, broker.ErrMessageTooLarge):
+		return protocol.StatusMessageTooLarge
+	case errors.Is(err, broker.ErrStorageFailure):
+		return protocol.StatusStorageError
 	case errors.Is(err, model.ErrInvalidTopicName):
 		return protocol.StatusInvalidTopic
 	case errors.Is(err, model.ErrInvalidGroupName):
