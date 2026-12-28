@@ -1,71 +1,115 @@
 package broker
 
 import (
+	"context"
 	"sync"
 	"time"
 
+	"github.com/LeinXbit/GoMQ/internal/config"
 	"github.com/LeinXbit/GoMQ/internal/model"
+	"github.com/LeinXbit/GoMQ/internal/storage"
 )
 
-// Partition is the runtime representation of one partition.
-//
-// In S2 its log is in-memory only; S3 replaces the storage behind the same
-// broker-level API with WAL segments and S4 adds recovery.
+// Partition is the runtime representation of one partition backed by a
+// per-partition WAL writer goroutine (S3). ACK state, consumer groups and
+// persisted offsets are added in S5.
 type Partition struct {
 	Topic string
 	ID    int32
 
+	log *storage.PartitionLog
+
 	mu       sync.Mutex
-	messages []*model.Message // offsets are contiguous starting at 0 in memory
-	notifyCh chan struct{}    // closed and replaced on every append (broadcast)
+	notifyCh chan struct{} // closed and replaced on every successful append
 }
 
-func newPartition(topic string, id int32) *Partition {
+func newPartition(topic string, id int32, cfg config.Config) (*Partition, error) {
+	dir := storage.PartitionDir(cfg.Broker.DataDir, topic, id)
+	log, err := storage.OpenPartitionLog(storage.LogOptions{
+		Dir:            dir,
+		MaxMessageSize: cfg.Broker.MaxMessageSize,
+		SegmentSize:    cfg.Storage.SegmentSize,
+		IndexInterval:  cfg.Storage.IndexInterval,
+		SyncPolicy:     cfg.Storage.SyncPolicy,
+		FlushInterval:  cfg.Storage.FlushInterval.Std(),
+		BatchSize:      cfg.Producer.BatchSize,
+	})
+	if err != nil {
+		return nil, err
+	}
 	return &Partition{
 		Topic:    topic,
 		ID:       id,
+		log:      log,
 		notifyCh: make(chan struct{}),
-	}
+	}, nil
 }
 
-// append stores a cloned message and assigns the next offset and timestamp.
-func (p *Partition) append(msg *model.Message) model.Message {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	offset := uint64(len(p.messages))
+// append persists a message through the partition WAL writer and assigns the
+// next offset and storage timestamp. It broadcasts to long-poll waiters only
+// after the append is durable.
+func (p *Partition) append(ctx context.Context, msg *model.Message) (model.Message, error) {
 	ts := msg.Timestamp
 	if ts.IsZero() {
 		ts = time.Now()
 	}
-	stored := &model.Message{
+	rec := storage.Record{
+		Timestamp: ts.UnixMilli(),
+		MessageID: []byte(msg.ID),
+		Key:       msg.Key,
+		Value:     msg.Value,
+		Headers:   msg.Headers,
+	}
+	result, err := p.log.Append(ctx, rec)
+	if err != nil {
+		return model.Message{}, err
+	}
+	p.mu.Lock()
+	close(p.notifyCh)
+	p.notifyCh = make(chan struct{})
+	p.mu.Unlock()
+
+	return model.Message{
 		ID:        msg.ID,
 		Topic:     p.Topic,
 		Partition: p.ID,
-		Offset:    offset,
+		Offset:    result.Offset,
 		Key:       cloneBytes(msg.Key),
 		Value:     cloneBytes(msg.Value),
 		Headers:   cloneHeaders(msg.Headers),
-		Timestamp: ts.UTC(),
-	}
-	p.messages = append(p.messages, stored)
-
-	// Broadcast to waiters: close the current channel and install a fresh one.
-	close(p.notifyCh)
-	p.notifyCh = make(chan struct{})
-	return *stored
+		Timestamp: time.UnixMilli(result.Timestamp).UTC(),
+	}, nil
 }
 
-// snapshotRangeLocked copies message pointers in [start, end). Caller holds p.mu.
-func (p *Partition) snapshotRangeLocked(start, end uint64) []model.Message {
-	if start >= end {
-		return nil
+func (p *Partition) waitChan() <-chan struct{} {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.notifyCh
+}
+
+func (p *Partition) read(offset uint64, maxCount int, maxBytes int64) ([]model.Message, error) {
+	records, err := p.log.Read(offset, maxCount, maxBytes)
+	if err != nil {
+		return nil, err
 	}
-	out := make([]model.Message, 0, end-start)
-	for _, m := range p.messages[start:end] {
-		out = append(out, *m)
+	out := make([]model.Message, len(records))
+	for i, rec := range records {
+		out[i] = model.Message{
+			ID:        string(rec.MessageID),
+			Topic:     p.Topic,
+			Partition: p.ID,
+			Offset:    rec.Offset,
+			Key:       rec.Key,
+			Value:     rec.Value,
+			Headers:   rec.Headers,
+			Timestamp: time.UnixMilli(rec.Timestamp).UTC(),
+		}
 	}
-	return out
+	return out, nil
+}
+
+func (p *Partition) close(ctx context.Context) error {
+	return p.log.Close(ctx)
 }
 
 func cloneBytes(b []byte) []byte {

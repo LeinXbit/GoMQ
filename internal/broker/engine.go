@@ -2,11 +2,13 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/model"
+	"github.com/LeinXbit/GoMQ/internal/storage"
 )
 
 // consumerKey identifies an in-memory S2 consumer cursor.
@@ -62,7 +64,9 @@ func (b *Broker) ResolvePartition(topic string, partition int32, key []byte) (in
 	return partition, nil
 }
 
-// PublishMessage appends a message to an explicit partition in memory (S2).
+// PublishMessage appends a message to an explicit partition through the
+// partition WAL writer (S3). Success is returned only after the record is
+// fsynced according to storage.sync_policy.
 func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int32, msg *model.Message) (PublishOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return PublishOutcome{}, err
@@ -87,7 +91,16 @@ func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int
 	}
 	b.mu.RUnlock()
 
-	stored := p.append(msg)
+	stored, err := p.append(ctx, msg)
+	if err != nil {
+		if errors.Is(err, storage.ErrRecordTooLarge) {
+			return PublishOutcome{}, fmt.Errorf("%w: %v", ErrMessageTooLarge, err)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return PublishOutcome{}, err
+		}
+		return PublishOutcome{}, fmt.Errorf("%w: %v", ErrStorageFailure, err)
+	}
 	return PublishOutcome{Partition: stored.Partition, Offset: stored.Offset, Timestamp: stored.Timestamp}, nil
 }
 
@@ -130,7 +143,10 @@ func (b *Broker) Fetch(ctx context.Context, group, topic string, partition int32
 		if err := ctx.Err(); err != nil {
 			return FetchOutcome{}, err
 		}
-		outcome, ready, ch := b.tryFetch(key, p, maxCount, maxBytes)
+		outcome, ready, ch, err := b.tryFetch(key, p, maxCount, maxBytes)
+		if err != nil {
+			return FetchOutcome{}, err
+		}
 		if ready {
 			return outcome, nil
 		}
@@ -147,56 +163,38 @@ func (b *Broker) Fetch(ctx context.Context, group, topic string, partition int32
 	}
 }
 
-// tryFetch attempts to take a batch from the cursor. When not ready it returns
-// the partition's current notification channel captured under the lock so the
-// caller cannot miss a concurrent append.
-func (b *Broker) tryFetch(key consumerKey, p *Partition, maxCount int, maxBytes int64) (FetchOutcome, bool, <-chan struct{}) {
+// tryFetch attempts to take a batch from the S3 disk-backed partition log.
+// When not ready it returns the notification channel captured before reading
+// the high watermark, so a concurrent append cannot be missed.
+func (b *Broker) tryFetch(key consumerKey, p *Partition, maxCount int, maxBytes int64) (FetchOutcome, bool, <-chan struct{}, error) {
 	b.consumerMu.Lock()
 	defer b.consumerMu.Unlock()
 
 	cursor := b.cursors[key]
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	hw := uint64(len(p.messages))
-	outcome := FetchOutcome{CommittedOffset: cursor, HighWatermark: hw}
+	ch := p.waitChan()
+	hw := p.log.HighWatermark()
 	if cursor >= hw {
-		return outcome, false, p.notifyCh
+		return FetchOutcome{CommittedOffset: cursor, HighWatermark: hw}, false, ch, nil
 	}
-
-	limit := hw - cursor
-	if uint64(maxCount) < limit {
-		limit = uint64(maxCount)
+	messages, err := p.read(cursor, maxCount, maxBytes)
+	if err != nil {
+		return FetchOutcome{}, false, nil, fmt.Errorf("%w: %v", ErrStorageFailure, err)
 	}
-
-	selected := make([]model.Message, 0, limit)
-	var totalBytes int64
-	for i := uint64(0); i < limit; i++ {
-		m := p.messages[cursor+i]
-		if maxBytes > 0 && len(selected) > 0 && totalBytes+messageFootprint(m) > maxBytes {
-			break
+	if len(messages) == 0 {
+		return FetchOutcome{}, false, nil, fmt.Errorf("%w: no records read at offset %d below high watermark %d", ErrStorageFailure, cursor, hw)
+	}
+	for i, m := range messages {
+		if m.Offset != cursor+uint64(i) {
+			return FetchOutcome{}, false, nil, fmt.Errorf("%w: non-contiguous record offset %d at cursor %d", ErrStorageFailure, m.Offset, cursor)
 		}
-		selected = append(selected, *m)
-		totalBytes += messageFootprint(m)
 	}
-
-	newCursor := cursor + uint64(len(selected))
+	newCursor := cursor + uint64(len(messages))
 	b.cursors[key] = newCursor
-	outcome.CommittedOffset = newCursor
-	outcome.Messages = selected
-	return outcome, true, nil
-}
-
-// messageFootprint is a conservative upper-bound estimate of a message's
-// contribution to a FETCH response: it covers message bytes, header encoding
-// overhead and per-record fixed fields, with slack for frame/envelope fields.
-func messageFootprint(m *model.Message) int64 {
-	n := int64(64 + len(m.ID) + len(m.Key) + len(m.Value))
-	for k, v := range m.Headers {
-		n += int64(6 + len(k) + len(v))
-	}
-	return n
+	return FetchOutcome{
+		CommittedOffset: newCursor,
+		HighWatermark:   p.log.HighWatermark(),
+		Messages:        messages,
+	}, true, nil, nil
 }
 
 func waitForChange(ctx context.Context, ch <-chan struct{}, timeout time.Duration) error {

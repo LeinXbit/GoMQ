@@ -17,4 +17,8 @@ var (
 	ErrInvalidPartition = errors.New("invalid partition")
 	// ErrInvalidAckOffset indicates an ACK offset that is not currently valid.
 	ErrInvalidAckOffset = errors.New("invalid ack offset")
+	// ErrMessageTooLarge indicates the encoded storage record payload exceeds max_message_size.
+	ErrMessageTooLarge = errors.New("message too large")
+	// ErrStorageFailure indicates a partition WAL write, sync, or read failure.
+	ErrStorageFailure = errors.New("storage failure")
 )

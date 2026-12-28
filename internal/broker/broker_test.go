@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/config"
 	"github.com/LeinXbit/GoMQ/internal/model"
@@ -24,6 +25,8 @@ func testConfig(t *testing.T) config.Config {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Broker.DataDir = t.TempDir()
+	// Keep batch-mode tests fast; dedicated storage tests cover flush_interval behavior.
+	cfg.Storage.FlushInterval = config.Duration(2 * time.Millisecond)
 	return cfg
 }
 

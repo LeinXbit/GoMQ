@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/LeinXbit/GoMQ/internal/storage"
@@ -47,14 +48,28 @@ func (b *Broker) Start(ctx context.Context) error {
 	}
 
 	topics := make(map[string]*Topic, len(metas))
+	closeOpened := func() {
+		for name, t := range topics {
+			if err := t.close(context.Background()); err != nil {
+				b.log.Error("failed to close topic during start failure", "topic", name, "error", err)
+			}
+		}
+	}
 	for _, meta := range metas {
 		if err := ctx.Err(); err != nil {
+			closeOpened()
 			return fail(err)
 		}
 		if err := storage.EnsureTopicDirs(dataDir, meta.Name, int(meta.PartitionCount)); err != nil {
+			closeOpened()
 			return fail(fmt.Errorf("prepare topic %q: %w", meta.Name, err))
 		}
-		topics[meta.Name] = newTopic(meta)
+		t, err := newTopic(meta, b.cfg)
+		if err != nil {
+			closeOpened()
+			return fail(fmt.Errorf("open topic %q: %w", meta.Name, err))
+		}
+		topics[meta.Name] = t
 	}
 
 	b.topics = topics
@@ -63,10 +78,8 @@ func (b *Broker) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown gracefully stops the broker. It is idempotent once stopped.
-//
-// S1 has no network listeners or write buffers; later stages extend the
-// stopping phase to drain requests, flush partition writers and offsets.
+// Shutdown gracefully stops the broker. It flushes and closes every partition
+// WAL writer, and is idempotent once stopped.
 func (b *Broker) Shutdown(ctx context.Context) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -87,11 +100,19 @@ func (b *Broker) Shutdown(ctx context.Context) error {
 	b.state = StateStopping
 	b.log.Info("broker stopping", "topics", len(b.topics))
 
-	// Topic metadata is atomically persisted on every change, so there are no
-	// dirty buffers in S1. Later stages flush partition writers and offsets here.
-	_ = ctx
+	var errs []error
+	for name, t := range b.topics {
+		if err := t.close(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("topic %q: %w", name, err))
+		}
+	}
 
 	b.state = StateStopped
 	b.log.Info("broker stopped")
+	if len(errs) > 0 {
+		err := errors.Join(errs...)
+		b.log.Error("broker shutdown completed with errors", "error", err)
+		return err
+	}
 	return nil
 }
