@@ -1,0 +1,122 @@
+// Package broker implements the GoMQ broker lifecycle and topic registry.
+package broker
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/LeinXbit/GoMQ/internal/config"
+	"github.com/LeinXbit/GoMQ/internal/model"
+	"github.com/LeinXbit/GoMQ/internal/storage"
+)
+
+// Broker is the core GoMQ broker runtime.
+type Broker struct {
+	cfg config.Config
+	log *slog.Logger
+
+	mu     sync.RWMutex
+	state  State
+	topics map[string]*Topic
+}
+
+// New creates a broker in StateNew. It validates cfg but does not touch disk.
+func New(cfg config.Config, logger *slog.Logger) (*Broker, error) {
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Broker{
+		cfg:    cfg,
+		log:    logger.With("component", "broker", "broker_id", cfg.Broker.ID),
+		state:  StateNew,
+		topics: make(map[string]*Topic),
+	}, nil
+}
+
+// State returns the current lifecycle state.
+func (b *Broker) State() State {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.state
+}
+
+// Config returns a copy of the broker configuration.
+func (b *Broker) Config() config.Config {
+	return b.cfg
+}
+
+// Topic returns the runtime topic with the given name.
+func (b *Broker) Topic(name string) (*Topic, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	t, ok := b.topics[name]
+	return t, ok
+}
+
+// Topics returns topic metadata sorted by name.
+func (b *Broker) Topics() []model.Topic {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.snapshotTopicsLocked()
+}
+
+func (b *Broker) snapshotTopicsLocked() []model.Topic {
+	out := make([]model.Topic, 0, len(b.topics))
+	for _, t := range b.topics {
+		out = append(out, t.Topic)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// CreateTopic creates a topic, persists its metadata first, then creates
+// partition directories. On directory failure the metadata is rolled back.
+func (b *Broker) CreateTopic(ctx context.Context, name string, partitions int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := model.ValidateUserTopicName(name); err != nil {
+		return err
+	}
+	if err := model.ValidatePartitionCount(partitions); err != nil {
+		return err
+	}
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.state != StateRunning {
+		return fmt.Errorf("%w (state=%s)", ErrBrokerNotRunning, b.state)
+	}
+	if _, exists := b.topics[name]; exists {
+		return fmt.Errorf("%w: %q", ErrTopicExists, name)
+	}
+
+	previous := b.snapshotTopicsLocked()
+	meta := model.Topic{
+		Name:           name,
+		PartitionCount: int32(partitions),
+		CreatedAt:      time.Now().UTC(),
+	}
+	next := append(previous, meta)
+	if err := storage.SaveTopics(b.cfg.Broker.DataDir, next); err != nil {
+		return fmt.Errorf("persist topic metadata: %w", err)
+	}
+	if err := storage.EnsureTopicDirs(b.cfg.Broker.DataDir, name, partitions); err != nil {
+		if rbErr := storage.SaveTopics(b.cfg.Broker.DataDir, previous); rbErr != nil {
+			b.log.Error("failed to roll back topic metadata", "topic", name, "error", rbErr)
+		}
+		return fmt.Errorf("create topic directories: %w", err)
+	}
+
+	b.topics[name] = newTopic(meta)
+	b.log.Info("topic created", "topic", name, "partitions", partitions)
+	return nil
+}

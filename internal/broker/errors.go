@@ -1,0 +1,16 @@
+package broker
+
+import "errors"
+
+var (
+	// ErrInvalidState indicates an operation is not allowed in the current broker state.
+	ErrInvalidState = errors.New("invalid broker state")
+	// ErrBrokerNotRunning indicates an operation requires a running broker.
+	ErrBrokerNotRunning = errors.New("broker is not running")
+	// ErrTopicExists indicates a topic with the same name already exists.
+	ErrTopicExists = errors.New("topic already exists")
+	// ErrTopicNotFound indicates the requested topic does not exist.
+	ErrTopicNotFound = errors.New("topic not found")
+	// ErrPartitionNotFound indicates the requested partition does not exist.
+	ErrPartitionNotFound = errors.New("partition not found")
+)
