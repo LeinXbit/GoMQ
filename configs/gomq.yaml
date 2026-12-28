@@ -1,0 +1,40 @@
+# GoMQ v1.0 example configuration. Every value below is also the built-in default.
+# Precedence: built-in defaults < this file < GOMQ_* environment variables < startup flags.
+
+broker:
+  id: 1
+  host: 127.0.0.1
+  port: 9092
+  http_port: 8080
+  data_dir: ./data
+  max_connections: 1000
+  max_message_size: 1048576
+
+storage:
+  segment_size: 67108864
+  index_interval: 4096
+  flush_interval: 100ms
+  sync_policy: batch
+
+producer:
+  batch_size: 100
+  batch_timeout: 10ms
+
+consumer:
+  max_poll_records: 100
+  session_timeout: 30s
+  visibility_timeout: 30s
+  max_inflight: 100
+
+retry:
+  max_retries: 3
+  initial_backoff: 1s
+  max_backoff: 30s
+
+metrics:
+  enabled: true
+  port: 9090
+
+log:
+  level: info
+  format: text
