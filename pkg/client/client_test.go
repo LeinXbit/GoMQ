@@ -1,0 +1,276 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/LeinXbit/GoMQ/pkg/protocol"
+)
+
+func fakeServer(t *testing.T, afterHandshake func(nc net.Conn)) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = nc.Close() }()
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		payload, _ := protocol.EncodeConnectResponse(protocol.ConnectResponse{
+			BrokerID:            1,
+			ServerVersion:       "fake",
+			SessionTimeoutMs:    1000,
+			VisibilityTimeoutMs: 1000,
+			MaxMessageSize:      1024,
+			MaxFrameSize:        66560,
+		})
+		if err := protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload})); err != nil {
+			return
+		}
+		if afterHandshake != nil {
+			afterHandshake(nc)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
+	return ln.Addr().String()
+}
+
+func dialFake(t *testing.T, addr string) *Client {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, addr, Options{ClientID: "test-client", Role: RoleBoth})
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	return c
+}
+
+func TestDialValidatesOptions(t *testing.T) {
+	ctx := context.Background()
+	if _, err := Dial(ctx, "127.0.0.1:1", Options{ClientID: "x", Role: 9}); err == nil {
+		t.Fatal("expected invalid role error")
+	}
+	if _, err := Dial(ctx, "127.0.0.1:1", Options{ClientID: strings.Repeat("a", 129)}); err == nil {
+		t.Fatal("expected client id too long error")
+	}
+	cctx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	if _, err := Dial(cctx, "127.0.0.1:0", Options{ClientID: "x"}); err == nil {
+		t.Fatal("expected dial error")
+	}
+}
+
+func TestDialHandshakeStatusError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		nc, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = nc.Close() }()
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusInvalidRequest, Message: "bad connect"}))
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = Dial(ctx, ln.Addr().String(), Options{ClientID: "bad"})
+	var se *protocol.StatusError
+	if !errors.As(err, &se) || se.Status != protocol.StatusInvalidRequest {
+		t.Fatalf("Dial error = %v, want StatusError INVALID_REQUEST", err)
+	}
+}
+
+func TestClientPingAndHeartbeat(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		for {
+			f, err := protocol.ReadFrame(nc, 1<<20)
+			if err != nil {
+				return
+			}
+			var resp *protocol.Frame
+			switch f.Command {
+			case protocol.CmdPing:
+				resp = protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK})
+			case protocol.CmdHeartbeat:
+				payload, _ := protocol.EncodeHeartbeatResponse(protocol.HeartbeatResponse{ServerTimeMs: 1700000000123})
+				resp = protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload})
+			default:
+				resp = protocol.NewErrorFrame(f.RequestID, protocol.StatusUnknownCommand, "unexpected")
+			}
+			if err := protocol.WriteFrame(nc, resp); err != nil {
+				return
+			}
+		}
+	})
+	c := dialFake(t, addr)
+	if c.Info().BrokerID != 1 || c.Info().ServerVersion != "fake" || c.Info().MaxFrameSize != 66560 {
+		t.Fatalf("info = %+v", c.Info())
+	}
+	ctx := context.Background()
+	if _, err := c.Ping(ctx); err != nil {
+		t.Fatalf("Ping: %v", err)
+	}
+	ms, err := c.Heartbeat(ctx)
+	if err != nil || ms != 1700000000123 {
+		t.Fatalf("Heartbeat = %d, err = %v", ms, err)
+	}
+}
+
+func TestClientRejectsRequestIDMismatch(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		bad := protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK})
+		bad.RequestID++
+		_ = protocol.WriteFrame(nc, bad)
+	})
+	c := dialFake(t, addr)
+	_, err := c.Ping(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "request id mismatch") {
+		t.Fatalf("Ping err = %v, want request id mismatch", err)
+	}
+}
+
+func TestClientErrorsFromErrorFrameAndStatus(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		_ = protocol.WriteFrame(nc, protocol.NewErrorFrame(f.RequestID, protocol.StatusNotConnected, "connect first"))
+		if f, err = protocol.ReadFrame(nc, 1<<20); err != nil {
+			return
+		}
+		_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusInvalidRequest, Message: "bad request"}))
+	})
+	c := dialFake(t, addr)
+	_, err := c.Ping(context.Background())
+	var se *protocol.StatusError
+	if !errors.As(err, &se) || se.Status != protocol.StatusNotConnected || !strings.Contains(se.Message, "connect first") {
+		t.Fatalf("Ping error = %v, want StatusError NOT_CONNECTED", err)
+	}
+	_, err = c.Ping(context.Background())
+	if !errors.As(err, &se) || se.Status != protocol.StatusInvalidRequest {
+		t.Fatalf("Ping error = %v, want StatusError INVALID_REQUEST", err)
+	}
+}
+
+func TestClientPublishRejectedPerRecord(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		payload, _ := protocol.EncodePublishResponse(protocol.PublishResponse{Results: []protocol.PublishResult{
+			{Status: protocol.StatusInvalidTopic, Partition: -1},
+		}})
+		_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload}))
+	})
+	c := dialFake(t, addr)
+	_, err := c.Publish(context.Background(), "bad topic", 0, Message{Value: []byte("x")})
+	var se *protocol.StatusError
+	if !errors.As(err, &se) || se.Status != protocol.StatusInvalidTopic {
+		t.Fatalf("Publish err = %v, want StatusError INVALID_TOPIC", err)
+	}
+}
+
+func TestClientContextCancelUnblocksFetch(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		// Consume the FETCH request and never reply until the client closes.
+		_, _ = protocol.ReadFrame(nc, 1<<20)
+		_, _ = io.Copy(io.Discard, nc)
+	})
+	c := dialFake(t, addr)
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c.Fetch(ctx, "g", "orders", 0, 10, 5*time.Second)
+		errCh <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Fetch err = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Fetch did not return after context cancel")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	if _, err := c.Ping(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Ping after Close err = %v, want ErrClosed", err)
+	}
+}
+
+func TestClientValidatesArgumentsBeforeNetwork(t *testing.T) {
+	c := &Client{}
+	if _, err := c.Fetch(context.Background(), "g", "t", 0, -1, 0); err == nil {
+		t.Fatal("Fetch negative maxCount should fail")
+	}
+	if _, err := c.Ack(context.Background(), "g", "t", 0, nil); err == nil {
+		t.Fatal("Ack empty offsets should fail")
+	}
+	tooMany := make([]uint64, protocol.MaxBatchCount+1)
+	if _, err := c.Ack(context.Background(), "g", "t", 0, tooMany); err == nil {
+		t.Fatal("Ack too many offsets should fail")
+	}
+	if _, err := c.Publish(context.Background(), "t", 0, Message{Headers: make([]Header, protocol.MaxRecordHeaders+1)}); err == nil {
+		t.Fatal("Publish with too many headers should fail encoding")
+	}
+}
+
+func TestClientDialDefaultClientIDAndError(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		for {
+			f, err := protocol.ReadFrame(nc, 1<<20)
+			if err != nil {
+				return
+			}
+			_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK}))
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c1, err := Dial(ctx, addr, Options{})
+	if err != nil {
+		t.Fatalf("Dial 1: %v", err)
+	}
+	defer func() { _ = c1.Close() }()
+	if c1.Info().BrokerID != 1 || c1.Info().ServerVersion != "fake" {
+		t.Fatalf("info = %+v", c1.Info())
+	}
+}
