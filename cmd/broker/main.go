@@ -13,6 +13,7 @@ import (
 
 	"github.com/LeinXbit/GoMQ/internal/broker"
 	"github.com/LeinXbit/GoMQ/internal/config"
+	"github.com/LeinXbit/GoMQ/internal/network"
 	"github.com/LeinXbit/GoMQ/internal/observability"
 )
 
@@ -82,12 +83,27 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
 		return 1
 	}
+	srv, err := network.NewServer(b, logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
+		_ = b.Shutdown(context.Background())
+		return 1
+	}
+	if err := srv.Start(context.Background()); err != nil {
+		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
+		_ = b.Shutdown(context.Background())
+		return 1
+	}
 
 	<-ctx.Done()
 	logger.Info("shutdown signal received")
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+	if err := srv.Shutdown(stopCtx); err != nil {
+		fmt.Fprintf(stderr, "gomq-broker: server shutdown failed: %v\n", err)
+		return 1
+	}
 	if err := b.Shutdown(stopCtx); err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: shutdown failed: %v\n", err)
 		return 1
