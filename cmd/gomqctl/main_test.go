@@ -34,6 +34,7 @@ func startTestBroker(t *testing.T) string {
 	cfg.Broker.Port = freePort(t)
 	cfg.Broker.DataDir = t.TempDir()
 	cfg.Metrics.Enabled = false
+	cfg.Storage.FlushInterval = config.Duration(2 * time.Millisecond)
 	logger := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	b, err := broker.New(cfg, logger)
 	if err != nil {

@@ -40,6 +40,7 @@ func newTestServer(t *testing.T, partitions int, mutate func(*config.Config)) (*
 	cfg.Broker.Port = freePort(t)
 	cfg.Broker.DataDir = t.TempDir()
 	cfg.Metrics.Enabled = false
+	cfg.Storage.FlushInterval = config.Duration(2 * time.Millisecond)
 	if mutate != nil {
 		mutate(&cfg)
 	}
