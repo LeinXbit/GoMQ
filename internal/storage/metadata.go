@@ -1,5 +1,6 @@
-// Package storage implements GoMQ persistence: topic metadata now, and the WAL,
-// segments, sparse indexes, recovery and consumer offsets log in later stages.
+// Package storage implements GoMQ persistence: topic metadata, the partition
+// WAL with segments and sparse indexes (S3), and (in later stages) recovery
+// and the consumer offsets log.
 package storage
 
 import (
