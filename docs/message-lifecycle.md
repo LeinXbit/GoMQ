@@ -1,6 +1,6 @@
 # GoMQ 消息生命周期与可靠性语义
 
-> 状态：v1.0 基线（S1 冻结）
+> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / In-flight / ACK / offsets.log 语义已实现）
 > 关联：[architecture.md](architecture.md) · [protocol.md](protocol.md) · [storage.md](storage.md)
 
 本文档回答六个核心问题：消息投递状态如何流转、In-flight 如何管理、ACK 与 Offset 如何持久化、Retry/DLQ 的崩溃窗口如何界定、Topic/Partition 如何恢复、Producer 重试与重复消息的边界在哪里。
@@ -118,6 +118,8 @@ ACK 状态:      ✓   ✓   ✗   ✓   ✓
 | RetryPending / Attempt | 内存 | NACK 时记录 | 丢失 → 按首次投递重投 |
 | CommittedOffset | `consumer_offsets/offsets.log` | 连续水位前进时追加并 `fsync` | 不回退；重启从该位点继续 |
 | Topic/Partition 列表 | `meta/topics.json` | 创建 Topic 时原子写入 | 保留 |
+
+> S5 实现说明：Owner 会话租约、In-flight 可见性截止时间与乱序 Acked 集合均只驻留内存；租约/可见性到期在下一次访问该分区状态（或 FETCH 长轮询按最近到期时间唤醒）时清理并唤醒等待者。HEARTBEAT 与连续有效的 FETCH 只续期 Owner 会话租约，不延长单条消息固定的可见性截止时间；会话断开、空闲超时或同 ClientID Fencing 会清除未提交的乱序 Acked 与 In-flight（已提交位点保留），未 ACK 消息按 At-least-once 重投。
 
 ## 6. Retry 与 DLQ 的语义和崩溃窗口
 

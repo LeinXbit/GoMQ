@@ -103,7 +103,7 @@ GoMQ 采用**双平面**通信：
 | 18 | INTERNAL_ERROR | Broker 内部错误 |
 | 19 | TIMEOUT | 操作超时 |
 | 20 | NOT_RUNNING | Broker 未处于运行状态 |
-| 21 | NOT_IMPLEMENTED | 命令/能力在当前阶段尚未实现（S2 中 NACK 返回此状态） |
+| 21 | NOT_IMPLEMENTED | 命令/能力在当前阶段尚未实现（S5 中 NACK 仍返回此状态，S6 实现重试与 DLQ） |
 
 ### 1.6 帧解析与错误处理
 
@@ -128,7 +128,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 - `CONNECTED` 状态再次 `CONNECT` 不重置会话。
 - 连接断开（检测到 EOF/RST/写失败/空闲超时）后：立即释放该连接持有的全部分区所有权，并清除相关在途记录；未 ACK 消息由后续 Owner 重新拉取。
 
-> **阶段性说明（S2 临时语义，尚未在 S5/S6 替换的部分）**：S3 已将分区日志替换为磁盘 WAL + Segment + 稀疏索引，重启后可读取已持久化历史消息；S4 已实现启动恢复，自动截断最后一个 Segment 的合法不完整尾部，中间损坏/CRC 错误会拒绝启动并报告位置，不可恢复时进程不监听端口。发布/刷盘/读取失败返回 `STORAGE_ERROR`，单条消息超过 `max_message_size` 返回 `MESSAGE_TOO_LARGE`。FETCH 仍不建立 Owner 与在途集合，而是按 `(Group, Topic, Partition)` 维护进程内游标并在返回时自动推进（ACK 对小于当前游标的 Offset 幂等返回，Offset ≥ 游标返回 `INVALID_ACK_OFFSET`）；NACK 仍返回 `NOT_IMPLEMENTED`。S5 替换为 Owner、In-flight 与持久化连续位点，S6 实现 NACK 重试与 DLQ。
+> **阶段性说明（S5 已落地部分）**：S3 已将分区日志替换为磁盘 WAL + Segment + 稀疏索引；S4 已实现启动恢复（自动截断最后一个 Segment 的合法不完整尾部，中间损坏/CRC 错误拒绝启动并报告位置）；S5 已实现 Consumer Group 静态所有权（首 FETCH 声明 Owner、同 ClientID 重连 Fencing 转移所有权、连接断开或空闲超时释放）、每分区有限 In-flight 窗口与可见性租约、乱序 ACK 连续水位以及 `consumer_offsets/offsets.log` 持久化恢复：FETCH 不再自动推进提交位点，ACK 仅 Owner 可发，仅连续水位前进时追加并 `fsync` offsets 记录后才返回新 `CommittedOffset`；`offsets.log` 或启动校验失败返回 `STORAGE_ERROR` 或使 Broker fail fast 启动失败。发布/刷盘/读取失败返回 `STORAGE_ERROR`，单条消息超过 `max_message_size` 返回 `MESSAGE_TOO_LARGE`；NACK 仍返回 `NOT_IMPLEMENTED`，重试、退避与 DLQ 由 S6 实现。
 
 ## 2. 命令体定义
 
@@ -214,7 +214,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 | Group | String | Consumer Group 名（1..128 字节） |
 | Topic | String | Topic 名 |
 | Partition | i32 | 分区 ID |
-| MaxCount | u32 | 最大返回条数；`0` 使用 `consumer.max_poll_records` |
+| MaxCount | u32 | 最大返回条数；`0` 使用 `consumer.max_poll_records`；超过 `consumer.max_poll_records` 时按该配置截断 |
 | MaxBytes | u32 | 响应消息体总字节软上限；`0` 表示不限制（仍受条数与帧长限制） |
 | WaitTimeoutMs | u32 | 长轮询等待毫秒数；`0` 立即返回；服务端上限 30000 |
 
@@ -222,9 +222,10 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 
 - 连接首次对某 `(Group, Topic, Partition)` 发起 FETCH：若分区无 Owner，则当前连接（ClientID）成为 Owner（静态声明式分配）；若 Owner 是其他活跃连接，返回 `PARTITION_OWNED_BY_OTHER`。
 - 同组同一 Partition 同一时刻只允许一个 Owner；不同 Group 相互独立。
-- 返回消息后，Broker 将这些 Offset 记入该 Group 的 In-flight 表并设置可见性租约（`consumer.visibility_timeout`）。
-- 存在待重试消息（RetryPending）时，只允许重投该消息，不返回新消息（见消息生命周期文档）。
-- 空闲且 `WaitTimeoutMs > 0` 时挂起等待新消息/重试到期/超时；超时返回 `OK` 且 `Count = 0`。
+- FETCH 不推进 `CommittedOffset`；返回消息后，Broker 将这些 Offset 记入该 Group 的 In-flight 表并设置可见性租约（`consumer.visibility_timeout`）。
+- 从 `CommittedOffset` 起顺序选择消息，跳过 `Acked` 与仍在可见性租约内的 In-flight；In-flight 窗口（`consumer.max_inflight`）已满时立即返回 `OK, Count = 0`（不阻塞等待 ACK）。
+- 存在待重试消息（RetryPending）时，只允许重投该消息，不返回新消息（S6 实现，见消息生命周期文档）。
+- 空闲且 `WaitTimeoutMs > 0` 时挂起等待新消息/可见性到期/ACK 释放/重试到期/超时；超时返回 `OK` 且 `Count = 0`；长轮询期间持续有效的 FETCH 保活 Owner 会话租约。
 
 响应 Payload（`Status = OK`）：
 
@@ -268,8 +269,8 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 语义：
 
 - 仅分区 Owner 可 ACK，否则返回 `NOT_PARTITION_OWNER`。
-- Offset 必须处于 `[CommittedOffset, HighWatermark)`；对已 ACK 的 Offset 重复 ACK 幂等返回 `OK`；已经 `< CommittedOffset` 的重复 ACK（例如提交成功后响应丢失导致重发）同样幂等返回 `OK` 且不改变位点；其他非法 Offset（如 `>= HighWatermark`）返回 `INVALID_ACK_OFFSET`。
-- Broker 标记已 ACK 并清除对应 In-flight；仅当**连续水位**前进时，追加 Consumer Offset 记录并 `fsync` 后才返回新的 `CommittedOffset`。
+- Offset 必须处于 `[CommittedOffset, HighWatermark)`；对已 ACK 的 Offset 重复 ACK 幂等返回 `OK`；已经 `< CommittedOffset` 的重复 ACK（例如提交成功后响应丢失导致重发）同样幂等返回 `OK` 且不改变位点；其他非法 Offset（如 `>= HighWatermark` 或尚未投递、不在 In-flight 且未 Acked）返回 `INVALID_ACK_OFFSET`。
+- 一个 ACK 批次内任一 Offset 非法时整批拒绝（不产生部分提交）；Broker 标记已 ACK 并清除对应 In-flight；仅当**连续水位**前进时，追加 Consumer Offset 记录并 `fsync` 后才更新内存位点并返回新的 `CommittedOffset`。
 - 乱序 ACK 不会越过空洞：例如 `1✓ 2✓ 3✗ 4✓ 5✓`，提交位点仍为 3（下一条待确认），只有 3 被处理后才推进到 6。
 
 ### 2.5 NACK（0x0005）
@@ -297,6 +298,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 
 语义：
 
+- S5 中 NACK 仍返回 `NOT_IMPLEMENTED`；重试、退避与 DLQ 在 S6 实现。
 - 仅 Owner 可 NACK，Offset 必须处于在途状态，否则返回 `INVALID_ACK_OFFSET`。
 - 第 `n` 次失败（`Attempt = n`）：
   - `n <= MaxRetries`：退避 `min(initial_backoff × 2^(n-1), max_backoff)`，`WillRetry = 1`，暂停该分区新消息拉取，到期后仅重投该 Offset（`Attempt = n`）。
@@ -307,8 +309,8 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 
 - 请求 Body：空。
 - 响应 Payload：`ServerTimeMs(i64)`。
-- 作用：刷新连接会话空闲计时，并续期该连接持有的分区租约与在途消息可见性租约中的会话部分。
-- 连接断开或空闲超时：释放所有权，清除在途；未 ACK 消息后续重新投递。
+- 作用：刷新连接会话空闲计时，并续期该连接持有的分区 Owner 会话租约；单条在途消息的可见性截止时间仍在投递时固定为 `now + consumer.visibility_timeout`，不随心跳延长（心跳只保活会话部分，避免长期不 ACK 的消息无限占用 In-flight 窗口）。
+- 连接断开或空闲超时：释放所有权，清除在途与未提交乱序 ACK；未 ACK 消息后续重新投递。
 
 ### 2.7 PING（0x0007）
 

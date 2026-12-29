@@ -140,7 +140,7 @@
 | S2 TCP 与内存收发 | 2.5 | — | G2 | 已完成（通过） |
 | S3 WAL 存储引擎 | 3 | — | G3 | 已完成（通过） |
 | S4 Recovery | 2.5 | — | G4 | 已完成（通过） |
-| S5 ACK/位点/消费组 | 3 | — | G5 | 未开始 |
+| S5 ACK/位点/消费组 | 3 | — | G5 | 已完成（通过） |
 | S6 Retry/DLQ | 2 | — | G6 | 未开始 |
 | S7 并发与可靠性 | 2.5 | — | G7 | 未开始 |
 | S8 可观测性与交付 | 3 | — | G8 | 未开始 |
@@ -190,6 +190,20 @@
   - 既有回归：S1～S3 的配置、协议、网络、客户端、CLI、WAL/索引与 Broker 测试全部保持通过；`tests/recovery` 与全量 `-race` 通过。
 - 阶段边界：S4 的“恢复 offsets”指分区日志 `nextOffset`/高水位与 Offset 分配连续性；`consumer_offsets/offsets.log` 与 Consumer 提交位点仍按 `storage.md` 在 S5 实现，S2 临时 FETCH 游标/NACK 语义保留至 S5/S6。
 - 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
+
+### S5 / G5（2026-12-29，通过）
+
+- 实现范围：`internal/storage/offsets.go` 实现 `consumer_offsets/offsets.log` 的 `GMQO` v1 记录编解码（Group/Topic/Partition 校验、CRC32C）、顺序恢复与同 Key 位点回退拒绝、合法不完整尾部截断并 `fsync`、`Append` 追加后 `fsync` 成功才更新内存位点（写/同步失败回滚文件并进入粘性失败）、`Lookup`/`Entries`/`Close`；`internal/broker/consumer.go` 实现每 `(Group, Topic, Partition)` 独立状态：首 FETCH 声明 Owner、同 ClientID Fencing 转移、连接断开/空闲超时释放、有限 In-flight 窗口与固定可见性截止时间、乱序 ACK 连续水位、Batch ACK 整体校验、仅连续水位前进时追加并 `fsync` offsets 后返回新 `CommittedOffset`、`Heartbeat` 续期会话租约但不延长单条消息可见性；`Broker.Start` 校验恢复位点引用的 Topic/Partition 存在且 `CommittedOffset <=` 分区高水位，失败时关闭已打开资源并 fail fast，`Shutdown` 关闭 offsets 日志；`internal/network` 为每连接分配 sessionID 并在 CONNECT 绑定 ClientID（同 ClientID Fencing 接管所有权）、FETCH/ACK/HEARTBEAT 传播会话身份、连接清理释放所有权，补充 `PARTITION_OWNED_BY_OTHER`/`NOT_PARTITION_OWNER` 状态映射；`pkg/client`、`gomqctl` 与 S2～S4 既有测试按“FETCH 不自动提交、ACK 推进位点”新语义适配；NACK 保持 `NOT_IMPLEMENTED` 留待 S6。
+- G5 验收证据：
+  - 乱序 ACK 连续水位：`TestConsumerOutOfOrderAckAndContiguousCommittedWatermark` 在 5 条消息上对 offset `0✓ 1✓ 2✗ 3✓ 4✓` 执行 ACK，提交位点停在 2（下一条待确认），重复 ACK 幂等，补齐 offset 2 后一次推进到 5 且 `offsets.log` 持久化为 5；`TestConsumerNetworkOutOfOrderAckAndGroupIsolation` 通过真实 TCP 客户端复现同一乱序 ACK 流程并返回 `CommittedOffset=2`，后续补齐推进到 5。
+  - 两个 Group 独立消费同一 Topic：`TestFetchGroupsAreIsolated`（g1 未 ACK、g2 提交到 3 互不影响）与 `TestConsumerNetworkOutOfOrderAckAndGroupIsolation`（group-a 停在 2、group-b 推进到 5，互不影响且另一会话同组访问返回 `PARTITION_OWNED_BY_OTHER` / `NOT_PARTITION_OWNER`）。
+  - 消费者断开后未 ACK 消息重投：`TestConsumerOwnershipHeartbeatAndSessionRelease`（A 提交 offset 0 后 `ReleaseSession`，保留 committed=1，B 重投 1..3 并提交到 4）、`TestConsumerIdleOwnershipExpires`（空闲超过 `session_timeout` 释放所有权并重投）、`TestConsumerSameClientIDAttachTransfersOwnership`（同 ClientID 新会话接管并丢弃旧 In-flight/未提交乱序 ACK，重投 0..2）；`TestConsumerNetworkDisconnectReleasesOwnershipAndRedelivers` 关闭真实 TCP 连接后验证 session/connection 回收，B 从 committed=1 重投 offset 1、2；`TestConsumerNetworkFencingTransfersOwnership` 验证同 ClientID 重连 Fencing 关闭旧连接并接管所有权。
+  - Broker 重启后 offsets 正确恢复：`TestConsumerOffsetsPersistAcrossRestart` 提交 offset 0、1（committed=2）后关闭并重启 Broker，新实例只投递 offset 2、HighWatermark=3，随后 ACK 推进到 3；`TestConsumerOffsetsStartupValidationAndTailRepair` 覆盖启动时拒绝位点超过高水位、引用未知 Topic、引用未知 Partition、CRC 损坏（均 fail fast 且状态为 `Stopped`）以及合法不完整尾部截断修复后从原提交位点继续。
+  - 窗口/租约/存储失败：`TestConsumerInFlightWindowFullReturnsImmediately`（窗口满立即 `OK Count=0`、ACK 乱序释放窗口后跳过 In-flight 继续投递）、`TestConsumerVisibilityTimeoutRedelivery` 与 `TestConsumerNetworkVisibilityRedelivery`（可见性到期重投）、`TestConsumerLongPollWakesOnVisibilityExpiry`（长轮询按最近可见性到期唤醒）、`TestConsumerOwnershipHeartbeatAndSessionRelease`（心跳超过 `session_timeout` 仍保活所有权，但不延长 300ms 可见性截止时间，到期后重投）、`TestConsumerAckStorageFailureKeepsState`（offsets 日志不可写返回 `ErrStorageFailure` 且内存 committed/in-flight 状态不变）、`TestOffsetsLogAppendFailureIsStickyAndTransactional`（写/同步失败不更新内存位点、回滚文件、后续追加粘性失败、重开恢复旧位点）。
+  - 存储格式与恢复单测：`TestOffsetRecordRoundTripAndValidation`（正常/最大 Group+Topic/保留 Topic 名往返、非法字段拒绝、每个截断前缀判定 `ErrIncompleteRecord`、坏 Magic/Version/Reserved/Length/CRC/长度不一致判定 `ErrCorruptRecord`）、`TestOffsetsLogAppendReopenAndLatest`（多次追加同 Key 取最新、相同位点允许、重开恢复、关闭后拒绝写入）、`TestOffsetsLogRecoveryClassification`（合法不完整尾部截断并继续追加、坏前缀/CRC 损坏不截断、位点回退报损坏与字节位置、非法长度、空文件）、`TestOffsetsLogReadHelpers`。
+  - 既有回归与强杀恢复：S1～S4 全部测试适配后通过；`tests/recovery` 20 轮真实 Broker 子进程强制终止恢复流程在每轮恢复校验中按 S5 语义 ACK 读取后继续通过。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
+- 阶段边界：NACK、重试、指数退避与 DLQ 仍按计划在 S6 实现（当前 NACK 返回 `NOT_IMPLEMENTED`，`FetchRecord.Attempt` 恒为 0）；HTTP 管理接口与 Prometheus 指标在 S8 实现。
 
 ## 8. 仓库与提交约定
 

@@ -1,6 +1,6 @@
 # GoMQ 存储引擎设计
 
-> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现；S4 Recovery 与崩溃一致性已实现）
+> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现；S4 Recovery 与崩溃一致性已实现；S5 Consumer Offset 日志已实现）
 > 关联：[architecture.md](architecture.md) · [protocol.md](protocol.md) · [message-lifecycle.md](message-lifecycle.md)
 
 存储引擎是 GoMQ 的核心：消息先追加写入磁盘日志，再对外返回持久化确认；内存中的 Topic 注册表、Offset、消费位点都必须能够从磁盘重建。**WAL 是唯一事实来源。**
@@ -219,7 +219,7 @@ Broker Ready
 ### 8.2 写入与恢复规则
 
 - 仅当某个 `(Group, Topic, Partition)` 的**连续水位前进**时，才追加一条新记录；记录的是新的 `CommittedOffset`（下一条待确认位置）。
-- 追加后必须 `fsync` 完成，才向 Consumer 返回新的 `CommittedOffset`（允许跨请求组提交，但不允许未刷盘先返回）。
+- 追加后必须 `fsync` 完成，才向 Consumer 返回新的 `CommittedOffset`（v1.0 实现为单条记录追加后立即 `fsync`，不在 ACK 请求之间组提交）；写入或 `fsync` 失败时不更新内存位点、尝试回滚文件到追加前长度，并进入粘性失败状态（后续追加继续失败，协议层映射为 `STORAGE_ERROR`）。
 - 仅在消费者会话内存中记录的“乱序已 ACK”不会持久化：崩溃后它们会重新投递（At-least-once 允许重复，不允许丢失）。
 - 恢复：顺序扫描 `offsets.log`，校验 Magic/Version/Length/CRC；同一 `(Group, Topic, Partition)` 以**最后一条**记录为准（禁止 Offset 回退：恢复时若后一条小于前一条视为损坏）。
 - 尾部不完整（最后一条记录字节不足）→ 截断到上一条完整记录末尾；中间损坏或 CRC 错误 → 启动失败。
@@ -250,5 +250,7 @@ Broker Ready
   - `index.go` / `segment.go`：尾部截断后若既有 `.idx` 指向被截断区域则按扫描结果原子重建；截断后为空的最后 Segment 可正常打开并接受首条记录。
   - `broker`：启动时把 topic/partition/logger 传入分区恢复流程，`broker started` 附带整体 `recovery_duration`；损坏数据使 `Start` 返回带位置信息的错误并转为 `Stopped`。
   - `tests/recovery`：真实 Broker 子进程写入过程中随机时刻强制终止（Unix `SIGKILL` / Windows `TerminateProcess`）连续 20 轮，重启后验证所有已确认消息零丢失且 Offset 连续。
-- S5：实现 `offsets.log` 写入与恢复（Consumer 提交位点）；S4 的 `nextOffset`/高水位恢复仅针对分区消息日志。
+- S5 已实现（`internal/storage` / `internal/broker`）：
+  - `offsets.go`：`consumer_offsets/offsets.log` 的 `GMQO` v1 记录编解码（Group/Topic 名称校验、Partition 范围、CRC32C、尾部截断与损坏分类）、`OffsetsLog.Open` 顺序恢复与同 Key 位点单调校验（回退视为损坏并报告字节位置）、合法不完整尾部截断并 `fsync`、`Append` 追加后 `fsync` 且仅在成功后更新内存最新位点（写/同步失败回滚并粘性失败）、`Lookup`/`Entries`/`Close`。
+  - `broker`：`Start` 在打开分区 WAL 后打开 `offsets.log`，逐条校验引用的 Topic/Partition 存在且 `CommittedOffset <= 高水位`，任何不一致或损坏使启动失败并关闭已打开资源；`Shutdown` 在关闭各分区日志后关闭 offsets 日志；Consumer Group 状态（Owner、In-flight、乱序 ACK、连续位点）位于 `internal/broker/consumer.go`。
 - S6：DLQ 复用普通 Topic 日志与记录格式（带 DLQ 元数据 Header，见消息生命周期文档）。

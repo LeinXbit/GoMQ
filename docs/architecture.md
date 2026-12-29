@@ -1,6 +1,6 @@
 # GoMQ 架构设计
 
-> 状态：v1.0 基线（S1 冻结）
+> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / ACK / Owner 租约 / offsets.log 已落地）
 > 关联文档：[protocol.md](protocol.md) · [storage.md](storage.md) · [message-lifecycle.md](message-lifecycle.md) · [design-decisions.md](design-decisions.md) · [development-plan.md](development-plan.md)
 
 ## 1. 定位与边界
@@ -36,7 +36,7 @@ v1.0 明确不做：多节点集群、Raft、跨节点复制、多副本容灾�
 ┌─────────────────────────────────────────────────────────────────────┐
 │                           Broker Layer                              │
 │  internal/broker: Lifecycle · Topic/Partition Registry              │
-│  internal/group (S5): Group Coordinator · Partition Ownership       │
+│  internal/broker/consumer.go (S5): Consumer State · Ownership       │
 │  internal/retry (S6): Retry Manager · DLQ Writer                    │
 └───────────────┬─────────────────────────────────────────────────────┘
                 ▼
@@ -76,12 +76,11 @@ gomq/
 │   ├── gomqctl/       # 运维/演示 CLI（S2 起，S8 完善）
 │   └── benchmark/     # 压测入口（S8）
 ├── internal/
-│   ├── broker/        # Broker 生命周期、Topic/Partition 注册表
+│   ├── broker/        # Broker 生命周期、Topic/Partition、Consumer Group 状态（consumer.go）
 │   ├── config/        # 默认值 + YAML + 环境变量 + 启动参数 + 校验
 │   ├── model/         # Message / Topic / Partition / ConsumerGroup 领域类型与校验
 │   ├── network/       # TCP Server、帧编解码、连接、请求分发
 │   ├── storage/       # WAL/Segment/Index/Recovery、Topic 元数据、Offsets 日志
-│   ├── group/         # Consumer Group 协调与 Partition 所有权（S5）
 │   ├── retry/         # 重试调度与 DLQ 写入（S6）
 │   └── observability/ # slog 日志、Prometheus 指标
 ├── pkg/
@@ -183,13 +182,14 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；Consumer Offsets 与 `offsets.log` 在第 4 步由 S5 接入，关闭顺序在此冻结。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（每次 ACK 水位推进已即时 `fsync`），关闭顺序在此冻结。
 
 ## 7. 错误模型
 
 - 内部错误使用 `errors.Is/As` 可判定的哨兵错误或类型化错误，并携带上下文（topic、partition、offset、file、position）。
 - 协议层错误映射为 [protocol.md](protocol.md) 中的状态码；未知内部错误统一返回 `INTERNAL_ERROR`，不回传堆栈或敏感路径。
-- 存储层错误区分：参数/配置错误、非法的持久化状态（损坏）、临时 IO 错误。**磁盘写入或 `fsync` 失败绝不能向 Producer/Consumer 返回成功。** S3 中分区 WAL 写/刷盘失败后进入粘性失败状态（`ErrStorageFailed`），该批次及其后的写入均失败；Broker 以 `ErrStorageFailure` / `ErrMessageTooLarge` 暴露，协议层分别映射为 `STORAGE_ERROR` / `MESSAGE_TOO_LARGE`，不向客户端泄露内部路径。
+- 存储层错误区分：参数/配置错误、非法的持久化状态（损坏）、临时 IO 错误。**磁盘写入或 `fsync` 失败绝不能向 Producer/Consumer 返回成功。** S3 中分区 WAL 写/刷盘失败后进入粘性失败状态（`ErrStorageFailed`），该批次及其后的写入均失败；S5 中 `offsets.log` 写/刷盘失败同样保持内存位点不变、回滚文件并粘性失败；Broker 以 `ErrStorageFailure` / `ErrMessageTooLarge` 暴露，协议层分别映射为 `STORAGE_ERROR` / `MESSAGE_TOO_LARGE`，不向客户端泄露内部路径。
+- Consumer 错误模型（S5）：非 Owner 的 FETCH 返回 `PARTITION_OWNED_BY_OTHER`，非 Owner 的 ACK 返回 `NOT_PARTITION_OWNER`，非法/不在途 ACK 返回 `INVALID_ACK_OFFSET`；租约到期或连接断开释放的所有权与在途状态不持久化，已提交位点保留。
 - 启动恢复遇到不可自动修复的损坏时**快速失败**（fail fast），日志给出 topic、partition、Segment 文件与字节位置；只有最后一个 Segment 末尾物理不完整且从未确认的记录会被自动截断，完整记录 CRC 错误或中间损坏一律拒绝启动。
 - 启动恢复日志记录每个分区的恢复耗时与修复统计（`recovery_duration`、`truncated_bytes`、`indexes_rebuilt`、`next_offset`），失败路径同样记录耗时与错误。
 
@@ -232,4 +232,12 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - 恢复日志：成功输出 `partition log recovered`（`topic`、`partition`、`segments`、`records`、`next_offset`、`truncated_bytes`、`indexes_rebuilt`、`recovery_duration`），失败输出 `partition log recovery failed`（含 `error` 与 `recovery_duration`）；`Broker.Start` 在 `broker started` 附带整体 `recovery_duration`，失败时记录 `broker start failed` 并将状态置为 `Stopped`。
 - `internal/broker`：分区恢复传入 topic/partition/logger；恢复后的高水位与 Offset 分配连续，截断后的最后 Segment 可直接继续追加。
 - `tests/recovery`：启动真实 Broker 子进程做写入，在首条消息确认后的随机时刻强制终止进程（Unix `SIGKILL` / Windows `TerminateProcess`），同一数据目录重启并逐条验证累计已确认消息零丢失且 Offset 连续，共 20 轮。
-- 未变更协议编码与依赖；`consumer_offsets/offsets.log` 与 Consumer 提交位点仍按计划在 S5 实现。
+- 未变更协议编码与依赖；`consumer_offsets/offsets.log` 与 Consumer 提交位点在 S5 实现（已落地，见第 13 节）。
+
+## 13. S5 已落地范围
+
+- `internal/storage/offsets.go`：`GMQO` v1 Consumer Offset 记录编解码与 CRC32C 校验；`OpenOffsetsLog` 顺序扫描恢复最新位点、拒绝同 Key 位点回退与中间损坏/CRC 错误、仅截断合法不完整尾部并 `fsync`；`Append` 追加并 `fsync` 成功后才更新内存位点，写/同步失败回滚文件并进入粘性失败；`Lookup`/`Entries`/`Close`。
+- `internal/broker/consumer.go`：每个 `(Group, Topic, Partition)` 独立状态（CommittedOffset、乱序 Acked、In-flight 可见性截止时间、单 Owner 会话租约）；FETCH 首请求声明所有权、同组其它活跃会话返回 `PARTITION_OWNED_BY_OTHER`、按 CommittedOffset 扫描跳过 Acked/In-flight、遵守 `max_inflight` 窗口（满时立即返回空）、`max_poll_records` 与字节软上限，并登记 In-flight 租约；ACK 仅 Owner 可发，Batch 先整体校验后提交，乱序 ACK 仅连续水位前进时追加 `offsets.log` 并 `fsync`，成功后才更新内存；HEARTBEAT 续期会话租约但不延长单条消息固定的可见性截止时间；连接断开/空闲超时释放所有权并清除 In-flight 与未提交乱序 ACK，已提交位点保留；同 ClientID 重连 Fencing 将所有权转移给新会话并丢弃旧在途/乱序 ACK 状态。
+- `internal/network`：每连接分配唯一 sessionID 并在 CONNECT 时绑定 ClientID、触发同 ClientID Fencing 所有权转移；FETCH/ACK/HEARTBEAT 携带会话身份；连接清理释放该 sessionID 持有的所有权；补充 `PARTITION_OWNED_BY_OTHER` 与 `NOT_PARTITION_OWNER` 错误状态映射；NACK 仍返回 `NOT_IMPLEMENTED`（S6 实现）。
+- `internal/broker` 启动校验：恢复的 `offsets.log` 必须引用已存在的 Topic/Partition 且 `CommittedOffset <=` 分区高水位，否则启动失败并关闭已打开资源；关闭时在分区日志之后关闭 offsets 日志。
+- 测试覆盖：乱序 ACK 连续水位与持久化、Group 隔离、窗口满立即返回、可见性超时重投与长轮询唤醒、心跳保活但不延长可见性、空闲租约过期、断连重投、同 ClientID Fencing、offsets 重启恢复、启动校验失败（未知 Topic/Partition、位点超出高水位、CRC 损坏）与合法尾部修复、offsets 写/同步失败粘性与事务性；真实 TCP 连接下的乱序 ACK/Group 隔离/断连/Fencing/可见性重投集成测试；S4 强制终止恢复测试适配 ACK 流程后保持通过。
