@@ -139,7 +139,7 @@
 | S1 骨架与规格冻结 | 1.5 | 1.5 | G1 | 已完成（通过） |
 | S2 TCP 与内存收发 | 2.5 | — | G2 | 已完成（通过） |
 | S3 WAL 存储引擎 | 3 | — | G3 | 已完成（通过） |
-| S4 Recovery | 2.5 | — | G4 | 未开始 |
+| S4 Recovery | 2.5 | — | G4 | 已完成（通过） |
 | S5 ACK/位点/消费组 | 3 | — | G5 | 未开始 |
 | S6 Retry/DLQ | 2 | — | G6 | 未开始 |
 | S7 并发与可靠性 | 2.5 | — | G7 | 未开始 |
@@ -178,6 +178,18 @@
   - 协议映射与兼容：`TestStatusForStorageErrors` 验证 `ErrStorageFailure → STORAGE_ERROR`、`ErrMessageTooLarge → MESSAGE_TOO_LARGE`；S2 全部网络/客户端/CLI 测试继续通过。
 - 实现语义补充（已写入 `storage.md` / `architecture.md` / `protocol.md`）：`batch` 策略下由每分区单写 Actor 按 `producer.batch_size` 或 `storage.flush_interval` 组提交，满批可立即提交，单请求等待至多 `flush_interval` 后刷盘；滚动时先同步关闭旧 Segment 的 `.log` 与 `.idx`，再创建新 Segment、同步目录并写入首条记录；写入/刷盘失败后分区进入粘性失败状态，该批及后续请求均失败且不推进高水位，失败批次不对外可见。S3 打开既有分区为 clean open（扫描校验全部记录、连续 Offset 与索引并重建损坏索引），最后 Segment 合法不完整尾部截断、`kill -9` 恢复与中间损坏区分在 S4 实现；FETCH 进程内自动推进游标与 NACK `NOT_IMPLEMENTED` 临时语义保留至 S5/S6。
 - 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test ./...`、`go test -race ./...` 全部通过。
+
+### S4 / G4（2026-12-29，通过）
+
+- 实现范围：`internal/storage` 恢复流程改造——扫描每个 Segment 时区分最后一个 Segment 的合法不完整尾部（完整前缀 `Length` 合法但正文/CRC 被截断，或末尾剩余字节不足固定前缀且已出现的 Magic/Version/Flags 合法）与其他损坏；仅对最后一个 Segment 的合法尾部执行 `Truncate` + `fsync` 并继续校验/重建索引，其余情况（完整记录 CRC 错误、非法 Length、坏 Magic/Version/Flags、中间损坏、非最后 Segment 不完整、Segment 缺号等）fail fast 且错误包含 Segment 文件名与字节位置。恢复后重建 Segment 元数据、`nextOffset`/高水位，截断后允许从连续 Offset 继续追加；增加 `topic`/`partition`/`logger` 恢复上下文与结构化恢复日志（成功 `partition log recovered`、失败 `partition log recovery failed`、`recovery_duration`、`truncated_bytes`、`indexes_rebuilt`、`records`、`segments`、`next_offset`）。`internal/broker` 启动时传入恢复上下文，`broker started` 记录整体 `recovery_duration`，损坏数据拒绝启动并把状态置为 `Stopped`。
+- G4 验收证据：
+  - `kill -9` 20 轮零丢失：`tests/recovery/TestKill9RecoveryTwentyRounds` 启动真实 Broker + TCP Server 子进程，Producer 持续发布并在首条 ACK 后随机延迟 8～37ms 强制终止进程（`os.Process.Kill`，Unix 为 `SIGKILL`，Windows 为 `TerminateProcess`），同一数据目录重启并通过 TCP 拉取累计全部已确认消息；每轮均验证 Offset 从 0 连续、无重复、Value 与 MessageID 一致且所有已确认消息存在。最近一次本地运行 20 轮累计确认 253 条消息（每轮均有确认，具体条数随随机终止时刻变化）。
+  - 尾部截断与索引重建：`TestRecoveryTruncatesIncompleteLastTailAndRebuildsIndex` 构造 3 条记录后截断最后记录，验证文件被截断到 200 字节、仅保留 Offset 0/1、高水位/nextOffset=2、指向被截断记录的索引条目触发原子重建（`indexes_rebuilt=1`、`truncated_bytes=83`）、恢复日志字段完整且继续发布得到 Offset 2；`TestRecoveryHandlesTornPrefixesAndEmptyLastSegment` 覆盖合法部分前缀（5 字节）、不足 4 字节前缀、整个 Segment 仅有一条撕裂记录时截断为空并接受首条新记录；`TestRecoveryCleansTemporaryIndexFiles` 确认重建不遗留临时文件。
+  - 损坏 fail fast 与定位：`TestRecoveryFailsFastOnCorruptionAtTailOrMiddle` 覆盖部分前缀坏 Magic、坏 Version、完整记录 CRC 错误（禁止截断）、中间记录损坏且其后仍有完整记录、末尾 Length 超过上限、非最后 Segment 尾部不完整（拒绝修复且报 `byte 300`）；`TestOpenFailsOnCorruptedStorage` 继续覆盖 CRC 错、坏 Magic、非法 Length、Offset 跳号、Segment 缺号与非法文件名；`TestBrokerStartFailsFastOnCorruptMiddleSegment` 验证 Broker 启动返回 `ErrCorruptStorage + ErrCRCMismatch`、错误与日志包含 `000001.log`/`byte 0`、状态转为 `Stopped` 且损坏文件未被修改。
+  - 恢复耗时日志：`TestRecoveryTruncatesIncompleteLastTailAndRebuildsIndex` 与 `TestRecoveryFailsFastOnCorruptionAtTailOrMiddle` 校验成功/失败日志均含 `recovery_duration=`；`TestBrokerRecoveryRepairsTornTailAndLogsDuration` 验证 `partition log recovered`、`truncated_bytes`、`broker started` 的 `recovery_duration` 与截断后 Broker 继续发布/读取。
+  - 既有回归：S1～S3 的配置、协议、网络、客户端、CLI、WAL/索引与 Broker 测试全部保持通过；`tests/recovery` 与全量 `-race` 通过。
+- 阶段边界：S4 的“恢复 offsets”指分区日志 `nextOffset`/高水位与 Offset 分配连续性；`consumer_offsets/offsets.log` 与 Consumer 提交位点仍按 `storage.md` 在 S5 实现，S2 临时 FETCH 游标/NACK 语义保留至 S5/S6。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
 
 ## 8. 仓库与提交约定
 

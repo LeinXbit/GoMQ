@@ -1,6 +1,6 @@
 # GoMQ 存储引擎设计
 
-> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现）
+> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现；S4 Recovery 与崩溃一致性已实现）
 > 关联：[architecture.md](architecture.md) · [protocol.md](protocol.md) · [message-lifecycle.md](message-lifecycle.md)
 
 存储引擎是 GoMQ 的核心：消息先追加写入磁盘日志，再对外返回持久化确认；内存中的 Topic 注册表、Offset、消费位点都必须能够从磁盘重建。**WAL 是唯一事实来源。**
@@ -135,7 +135,7 @@ Entry（16 字节）: Offset u64 | Position u64      # 重复 N 次
 - `broker.max_message_size`、`storage.segment_size`、`storage.flush_interval` 的合法值由配置校验保证。
 - 只有写入字节完整落到文件且完成对应刷盘（`sync` 每条；`batch` 对应批次）后，才可向 Producer 返回成功。
 - `async` 策略在 v1.0 不实现；配置为 `async` 时启动校验失败并提示 v1.0 仅支持 `sync` 和 `batch`。
-- `fsync` 或写入失败时：不得返回成功；该 Partition 立即进入粘性写失败状态（`ErrStorageFailed`），失败批次不推进高水位、不对外可见；该批及后续所有写入立即返回错误，协议层映射为 `STORAGE_ERROR`（`MESSAGE_TOO_LARGE` 单独映射，不暴露内部路径）。失败分区不再接受写入，需要重启并走恢复流程（S4 完善尾部修复/恢复语义）。
+- `fsync` 或写入失败时：不得返回成功；该 Partition 立即进入粘性写失败状态（`ErrStorageFailed`），失败批次不推进高水位、不对外可见；该批及后续所有写入立即返回错误，协议层映射为 `STORAGE_ERROR`（`MESSAGE_TOO_LARGE` 单独映射，不暴露内部路径）。失败分区不再接受写入，需要重启并走恢复流程。
 - Segment 滚动时先对旧 Segment 的 `.log` 与 `.idx` 执行 `fsync` 并关闭文件，再创建新 Segment、同步所在目录并切换写入目标；批次跨滚动时，旧段在切换前已落盘，最终活跃段在该批次返回前完成 `fsync`。
 - Segment 滚动、文件创建后必须保证目录项持久化（`fsync` 所在目录，Windows 除外）。
 
@@ -173,10 +173,10 @@ Broker Ready
 | 情况 | 判定 | 处理 |
 |---|---|---|
 | 恰好读到文件末尾且处于记录边界 | 正常结束 | 无需处理 |
-| 最后一条记录在最后一个 Segment 中不完整：`Length` 合法，但 EOF 时尚未读满声明的记录字节（含 CRC） | **合法的不完整尾部**（写入中断/断电撕裂） | 将文件截断到最后一条完整记录的结束位置；该记录从未被确认，因此不违反持久化承诺 |
-| 最后一个 Segment 末尾 `Length` 字段不在 `[30, 30+max_message_size]` 范围 | 损坏 | 启动失败 |
+| 最后一条记录在最后一个 Segment 中不完整：完整前缀存在且 `Length` 合法，但 EOF 时尚未读满声明的记录字节（含 CRC）；或末尾剩余字节不足固定前缀，且已出现的 Magic / Version / Flags 合法 | **合法的不完整尾部**（写入中断/断电撕裂） | 将文件截断到最后一条完整记录的结束位置并 `fsync`；该记录从未被确认，因此不违反持久化承诺 |
+| 最后一个 Segment 末尾前缀已出现 Magic / Version / Flags 但字段非法，或 `Length` 字段不在 `[30, 30+max_message_size]` 范围 | 损坏 | 启动失败 |
 | CRC32C 校验失败（记录长度完整但校验不符） | 损坏 | 启动失败，禁止截断 |
-| Magic / Version 不符 | 损坏 | 启动失败 |
+| Magic / Version / Flags 不符 | 损坏 | 启动失败 |
 | Offset 不连续（跳号、回退、重复） | 损坏 | 启动失败 |
 | 不完整尾部出现在非最后一个 Segment | 损坏（后续仍有数据） | 启动失败 |
 | 损坏位置之后仍存在更多字节（中间损坏） | 损坏 | 启动失败 |
@@ -186,9 +186,12 @@ Broker Ready
 
 ### 7.2 恢复后的状态
 
-- 每个 Partition 的 `nextOffset = 最后一个有效记录的 Offset + 1`（空分区为 0）。
+- 每个 Partition 的 `nextOffset = 最后一个有效记录的 Offset + 1`（空分区为 0），高水位与 `nextOffset` 一致。
 - 内存中的 Segment 描述（`id`、`base_offset`、`last_offset`、`size`）由扫描结果重建。
 - 活跃 Segment 为编号最大的 Segment。
+- 截断修复先对 `.log` 执行 `Truncate` 并 `fsync`；随后校验该 Segment 的 `.idx`，若索引条目指向被截断区域或与实际日志不一致则原子重建。
+- 恢复日志：每个既有分区输出一条结构化 `partition log recovered`，字段包含 `topic`、`partition`、`segments`、`records`、`next_offset`、`truncated_bytes`、`indexes_rebuilt`、`recovery_duration`；Broker 启动完成日志 `broker started` 同样附带整体 `recovery_duration`。恢复失败输出 `partition log recovery failed`（含 `topic`、`partition`、`error` 与 `recovery_duration`），`Broker.Start` 输出 `broker start failed` 并返回错误，进程以非零状态退出。
+- 恢复阶段不修改损坏的中间数据，不静默跳过损坏记录；错误信息包含 Segment 文件名与字节位置。
 
 ## 8. Consumer Offset 日志（`consumer_offsets/offsets.log`）
 
@@ -240,7 +243,12 @@ Broker Ready
   - `record.go`：Log Record v1 编解码与 CRC32C，空 Key、最大消息、Header 校验、截断记录区分（`ErrIncompleteRecord`）与损坏识别（`ErrCorruptRecord` / `ErrCRCMismatch`）。
   - `segment.go` / `index.go`：6 位编号 Segment 扫描与连续性校验、稀疏索引格式（`GMQI`）、打开时索引校验（头部、单调性、位置范围、位置处记录 Offset 一致性）与缺失/损坏/不一致时的原子重建、查找时容忍索引尾部不完整。
   - `wal.go`：每 Partition 独立写 Actor（Channel 接收请求）、`sync` 每请求刷盘与 `batch` 组提交（达到 `producer.batch_size` 或等待 `storage.flush_interval` 后统一刷盘一次）、Segment 滚动、严格读路径（稀疏索引定位起始 Segment/位置后顺序扫描并校验 CRC 与 Offset 连续）、粘性写失败语义、`Close` 排空已接收请求并同步/关闭文件。
-  - S3 启动打开既有分区时扫描并校验全部记录与索引（clean open）；最后 Segment 合法不完整尾部的自动截断与 `kill -9` 恢复测试在 S4 实现，S3 遇到截断或损坏直接启动失败。
-- S4：完整 Recovery 流程、合法不完整尾部截断、`kill -9` 崩溃恢复测试、中间损坏/尾部不完整的故障注入。
-- S5：实现 `offsets.log` 写入与恢复。
+  - S3 启动打开既有分区时扫描并校验全部记录与索引（clean open）。
+- S4 已实现（`internal/storage` / `internal/broker` / `tests/recovery`）：
+  - `record.go` / `segment.go`：最后 Segment 合法不完整尾部（含截断正文/CRC 与合法字段的部分前缀）检测、截断到最后完整记录边界并 `fsync`；前缀已出现字段损坏、`Length` 越界、完整记录 CRC 错误、中间损坏、非最后 Segment 不完整、Segment 缺号均 fail fast，并报告段文件名与字节位置。
+  - `wal.go`：Recovery 统计 `truncated_bytes`、`indexes_rebuilt`、`records`、`segments`、`next_offset`、`recovery_duration` 并输出结构化日志（成功与失败路径）；恢复后重建 Segment 元数据、`nextOffset` 与高水位，截断后可继续追加且 Offset 连续。
+  - `index.go` / `segment.go`：尾部截断后若既有 `.idx` 指向被截断区域则按扫描结果原子重建；截断后为空的最后 Segment 可正常打开并接受首条记录。
+  - `broker`：启动时把 topic/partition/logger 传入分区恢复流程，`broker started` 附带整体 `recovery_duration`；损坏数据使 `Start` 返回带位置信息的错误并转为 `Stopped`。
+  - `tests/recovery`：真实 Broker 子进程写入过程中随机时刻强制终止（Unix `SIGKILL` / Windows `TerminateProcess`）连续 20 轮，重启后验证所有已确认消息零丢失且 Offset 连续。
+- S5：实现 `offsets.log` 写入与恢复（Consumer 提交位点）；S4 的 `nextOffset`/高水位恢复仅针对分区消息日志。
 - S6：DLQ 复用普通 Topic 日志与记录格式（带 DLQ 元数据 Header，见消息生命周期文档）。

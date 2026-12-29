@@ -183,14 +183,15 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；Consumer Offsets 与完整崩溃恢复在第 3～5 步由 S4～S5 逐步接入，但顺序在此冻结。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；Consumer Offsets 与 `offsets.log` 在第 4 步由 S5 接入，关闭顺序在此冻结。
 
 ## 7. 错误模型
 
 - 内部错误使用 `errors.Is/As` 可判定的哨兵错误或类型化错误，并携带上下文（topic、partition、offset、file、position）。
 - 协议层错误映射为 [protocol.md](protocol.md) 中的状态码；未知内部错误统一返回 `INTERNAL_ERROR`，不回传堆栈或敏感路径。
 - 存储层错误区分：参数/配置错误、非法的持久化状态（损坏）、临时 IO 错误。**磁盘写入或 `fsync` 失败绝不能向 Producer/Consumer 返回成功。** S3 中分区 WAL 写/刷盘失败后进入粘性失败状态（`ErrStorageFailed`），该批次及其后的写入均失败；Broker 以 `ErrStorageFailure` / `ErrMessageTooLarge` 暴露，协议层分别映射为 `STORAGE_ERROR` / `MESSAGE_TOO_LARGE`，不向客户端泄露内部路径。
-- 启动恢复遇到不可自动修复的损坏时**快速失败**（fail fast），日志给出可定位的文件与位置。
+- 启动恢复遇到不可自动修复的损坏时**快速失败**（fail fast），日志给出 topic、partition、Segment 文件与字节位置；只有最后一个 Segment 末尾物理不完整且从未确认的记录会被自动截断，完整记录 CRC 错误或中间损坏一律拒绝启动。
+- 启动恢复日志记录每个分区的恢复耗时与修复统计（`recovery_duration`、`truncated_bytes`、`indexes_rebuilt`、`next_offset`），失败路径同样记录耗时与错误。
 
 ## 8. 可观测性
 
@@ -224,3 +225,11 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - `internal/broker`：Partition 由内存日志替换为 `storage.PartitionLog`，`PublishMessage` 仅在该分区记录按策略落盘后成功；`Fetch` 从 WAL 读取且保留 S2 临时消费游标与长轮询语义；`Start` 打开既有分区 WAL，失败时关闭已打开分区；`Shutdown` 关闭各分区日志排空已接收请求、同步并关闭文件；存储错误映射到 `ErrStorageFailure` / `ErrMessageTooLarge`。
 - `internal/network`：协议错误映射补充 `MESSAGE_TOO_LARGE` 与 `STORAGE_ERROR`（后者不返回内部细节）。
 - `internal/config` / 依赖约束不变：未新增外部依赖（仅既有 `gopkg.in/yaml.v3`）。
+
+## 12. S4 已落地范围
+
+- `internal/storage`：`OpenPartitionLog` 在打开既有分区时执行完整恢复：列出并校验连续 Segment → 顺序扫描记录（Magic/Version/Flags/Length/Offset 连续/CRC32C）→ 仅对最后一个 Segment 的合法不完整尾部（含截断正文/CRC 与合法字段的部分前缀）执行 `Truncate` + `fsync` → 计算 `nextOffset`/高水位并重建 Segment 元数据 → 校验/原子重建稀疏索引；完整长度 CRC 失败、前缀字段损坏、非法 Length 继续损坏、非最后 Segment 不完整、中间损坏与缺号均 fail fast，错误包含 Segment 文件名与字节位置。
+- 恢复日志：成功输出 `partition log recovered`（`topic`、`partition`、`segments`、`records`、`next_offset`、`truncated_bytes`、`indexes_rebuilt`、`recovery_duration`），失败输出 `partition log recovery failed`（含 `error` 与 `recovery_duration`）；`Broker.Start` 在 `broker started` 附带整体 `recovery_duration`，失败时记录 `broker start failed` 并将状态置为 `Stopped`。
+- `internal/broker`：分区恢复传入 topic/partition/logger；恢复后的高水位与 Offset 分配连续，截断后的最后 Segment 可直接继续追加。
+- `tests/recovery`：启动真实 Broker 子进程做写入，在首条消息确认后的随机时刻强制终止进程（Unix `SIGKILL` / Windows `TerminateProcess`），同一数据目录重启并逐条验证累计已确认消息零丢失且 Offset 连续，共 20 轮。
+- 未变更协议编码与依赖；`consumer_offsets/offsets.log` 与 Consumer 提交位点仍按计划在 S5 实现。
