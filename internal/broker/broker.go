@@ -23,10 +23,14 @@ type Broker struct {
 	state  State
 	topics map[string]*Topic
 
-	// consumerMu guards the S2 in-memory consumer cursors. It is replaced by
-	// persisted consumer groups and ACK tracking in S5.
-	consumerMu sync.Mutex
-	cursors    map[consumerKey]uint64
+	// consumerMu guards the S5 consumer-group state: committed offsets,
+	// out-of-order ACK sets, in-flight visibility deadlines and partition
+	// ownership leases. All state is in memory except CommittedOffset, which is
+	// persisted in offsetsLog.
+	consumerMu     sync.Mutex
+	consumers      map[consumerKey]*consumerState
+	consumerNotify chan struct{}
+	offsetsLog     *storage.OffsetsLog
 }
 
 // New creates a broker in StateNew. It validates cfg but does not touch disk.
@@ -38,11 +42,12 @@ func New(cfg config.Config, logger *slog.Logger) (*Broker, error) {
 		logger = slog.Default()
 	}
 	return &Broker{
-		cfg:     cfg,
-		log:     logger.With("component", "broker", "broker_id", cfg.Broker.ID),
-		state:   StateNew,
-		topics:  make(map[string]*Topic),
-		cursors: make(map[consumerKey]uint64),
+		cfg:            cfg,
+		log:            logger.With("component", "broker", "broker_id", cfg.Broker.ID),
+		state:          StateNew,
+		topics:         make(map[string]*Topic),
+		consumers:      make(map[consumerKey]*consumerState),
+		consumerNotify: make(chan struct{}),
 	}, nil
 }
 

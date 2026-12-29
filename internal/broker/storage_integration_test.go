@@ -78,8 +78,8 @@ func TestBrokerRestartReadsPersistedHistory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch after restart: %v", err)
 	}
-	if res.CommittedOffset != 3 || res.HighWatermark != 3 || len(res.Messages) != 3 {
-		t.Fatalf("fetch = committed %d hw %d len %d", res.CommittedOffset, res.HighWatermark, len(res.Messages))
+	if res.CommittedOffset != 0 || res.HighWatermark != 3 || len(res.Messages) != 3 {
+		t.Fatalf("fetch = committed %d hw %d len %d, want 0/3/3", res.CommittedOffset, res.HighWatermark, len(res.Messages))
 	}
 	m0 := res.Messages[0]
 	if m0.ID != "m0" || m0.Topic != "orders" || m0.Partition != 0 || m0.Offset != 0 {
@@ -171,13 +171,16 @@ func TestBrokerPersistsAcrossSegmentRolling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch after rolling restart: %v", err)
 	}
-	if len(res.Messages) != total || res.CommittedOffset != total || res.HighWatermark != total {
-		t.Fatalf("fetch = len %d committed %d hw %d", len(res.Messages), res.CommittedOffset, res.HighWatermark)
+	if len(res.Messages) != total || res.CommittedOffset != 0 || res.HighWatermark != total {
+		t.Fatalf("fetch = len %d committed %d hw %d, want 40/0/40", len(res.Messages), res.CommittedOffset, res.HighWatermark)
 	}
 	for i, m := range res.Messages {
 		if m.Offset != uint64(i) || !bytes.Equal(m.Value, values[i]) || string(m.Key) != "k" {
 			t.Fatalf("message %d = offset %d key %q value len %d", i, m.Offset, m.Key, len(m.Value))
 		}
+	}
+	if committed, err := b2.Ack(ctx, "after-roll", "orders", 0, messageOffsets(res.Messages)); err != nil || committed != total {
+		t.Fatalf("ack all after rolling restart committed=%d err=%v, want %d", committed, err, total)
 	}
 
 	// Oversized payloads are rejected with ErrMessageTooLarge by the storage boundary.

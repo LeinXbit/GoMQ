@@ -17,6 +17,12 @@ var (
 	ErrInvalidPartition = errors.New("invalid partition")
 	// ErrInvalidAckOffset indicates an ACK offset that is not currently valid.
 	ErrInvalidAckOffset = errors.New("invalid ack offset")
+	// ErrPartitionOwnedByOther indicates FETCH was sent by a non-owner session
+	// while another active session owns the consumer partition.
+	ErrPartitionOwnedByOther = errors.New("partition owned by another consumer")
+	// ErrNotPartitionOwner indicates ACK was sent by a session that does not own
+	// the consumer partition.
+	ErrNotPartitionOwner = errors.New("not partition owner")
 	// ErrMessageTooLarge indicates the encoded storage record payload exceeds max_message_size.
 	ErrMessageTooLarge = errors.New("message too large")
 	// ErrStorageFailure indicates a partition WAL write, sync, or read failure.

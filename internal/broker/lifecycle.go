@@ -74,9 +74,40 @@ func (b *Broker) Start(ctx context.Context) error {
 		topics[meta.Name] = t
 	}
 
+	offsetsLog, err := storage.OpenOffsetsLog(dataDir)
+	if err != nil {
+		closeOpened()
+		return fail(fmt.Errorf("open consumer offsets: %w", err))
+	}
+	if err := validateRecoveredOffsets(offsetsLog.Entries(), topics); err != nil {
+		_ = offsetsLog.Close()
+		closeOpened()
+		return fail(fmt.Errorf("validate consumer offsets: %w", err))
+	}
+
 	b.topics = topics
+	b.offsetsLog = offsetsLog
 	b.state = StateRunning
 	b.log.Info("broker started", "topics", len(topics), "recovery_duration", time.Since(recoveryStart))
+	return nil
+}
+
+func validateRecoveredOffsets(entries map[storage.OffsetKey]uint64, topics map[string]*Topic) error {
+	for key, committed := range entries {
+		t, ok := topics[key.Topic]
+		if !ok {
+			return fmt.Errorf("%w: consumer offset for group %q references unknown topic %q", storage.ErrCorruptStorage, key.Group, key.Topic)
+		}
+		partition, ok := t.Partition(key.Partition)
+		if !ok {
+			return fmt.Errorf("%w: consumer offset for group %q topic %q references unknown partition %d", storage.ErrCorruptStorage, key.Group, key.Topic, key.Partition)
+		}
+		hw := partition.log.HighWatermark()
+		if committed > hw {
+			return fmt.Errorf("%w: committed offset %d for group %q topic %q partition %d exceeds high watermark %d",
+				storage.ErrCorruptStorage, committed, key.Group, key.Topic, key.Partition, hw)
+		}
+	}
 	return nil
 }
 
@@ -106,6 +137,11 @@ func (b *Broker) Shutdown(ctx context.Context) error {
 	for name, t := range b.topics {
 		if err := t.close(ctx); err != nil {
 			errs = append(errs, fmt.Errorf("topic %q: %w", name, err))
+		}
+	}
+	if b.offsetsLog != nil {
+		if err := b.offsetsLog.Close(); err != nil {
+			errs = append(errs, fmt.Errorf("consumer offsets: %w", err))
 		}
 	}
 

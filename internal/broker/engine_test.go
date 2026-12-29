@@ -111,7 +111,7 @@ func TestPublishAndFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch: %v", err)
 	}
-	if res.CommittedOffset != 2 || res.HighWatermark != 3 || len(res.Messages) != 2 {
+	if res.CommittedOffset != 0 || res.HighWatermark != 3 || len(res.Messages) != 2 {
 		t.Fatalf("fetch1 = committed %d hw %d len %d", res.CommittedOffset, res.HighWatermark, len(res.Messages))
 	}
 	m0 := res.Messages[0]
@@ -131,11 +131,13 @@ func TestPublishAndFetch(t *testing.T) {
 		t.Fatalf("m1 = %+v", res.Messages[1])
 	}
 
+	// S5: FETCH no longer auto-commits. Offsets 0 and 1 are in flight, so a
+	// second fetch skips them and delivers offset 2; committed stays at 0.
 	res, err = b.Fetch(ctx, "g1", "orders", 0, 10, 0, 0)
 	if err != nil {
 		t.Fatalf("Fetch2: %v", err)
 	}
-	if res.CommittedOffset != 3 || res.HighWatermark != 3 || len(res.Messages) != 1 || res.Messages[0].Offset != 2 {
+	if res.CommittedOffset != 0 || res.HighWatermark != 3 || len(res.Messages) != 1 || res.Messages[0].Offset != 2 {
 		t.Fatalf("fetch2 = committed %d hw %d len %d", res.CommittedOffset, res.HighWatermark, len(res.Messages))
 	}
 
@@ -143,8 +145,13 @@ func TestPublishAndFetch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch3: %v", err)
 	}
-	if res.CommittedOffset != 3 || res.HighWatermark != 3 || len(res.Messages) != 0 {
+	if res.CommittedOffset != 0 || res.HighWatermark != 3 || len(res.Messages) != 0 {
 		t.Fatalf("fetch3 = committed %d hw %d len %d", res.CommittedOffset, res.HighWatermark, len(res.Messages))
+	}
+
+	committed, err := b.Ack(ctx, "g1", "orders", 0, []uint64{0, 1, 2})
+	if err != nil || committed != 3 {
+		t.Fatalf("Ack committed=%d err=%v, want 3", committed, err)
 	}
 }
 
@@ -160,13 +167,20 @@ func TestFetchGroupsAreIsolated(t *testing.T) {
 	if err != nil || len(resG1.Messages) != 3 {
 		t.Fatalf("g1 fetch len=%d err=%v", len(resG1.Messages), err)
 	}
-	// g2 still sees the whole stream from offset 0.
+	// g2 still sees the whole stream from offset 0 with its own committed offset.
 	resG2, err := b.Fetch(ctx, "g2", "orders", 0, 10, 0, 0)
 	if err != nil || len(resG2.Messages) != 3 || resG2.Messages[0].Offset != 0 {
 		t.Fatalf("g2 fetch = %+v err=%v", resG2, err)
 	}
-	if resG2.CommittedOffset != 3 {
-		t.Fatalf("g2 committed = %d, want 3", resG2.CommittedOffset)
+	if resG2.CommittedOffset != 0 {
+		t.Fatalf("g2 committed before ACK = %d, want 0", resG2.CommittedOffset)
+	}
+	committed, err := b.Ack(ctx, "g2", "orders", 0, []uint64{0, 1, 2})
+	if err != nil || committed != 3 {
+		t.Fatalf("g2 ack committed=%d err=%v, want 3", committed, err)
+	}
+	if g1, err := b.Fetch(ctx, "g1", "orders", 0, 10, 0, 0); err != nil || g1.CommittedOffset != 0 {
+		t.Fatalf("g1 committed after g2 ack = %d err=%v, want 0", g1.CommittedOffset, err)
 	}
 }
 
@@ -390,33 +404,43 @@ func TestAck(t *testing.T) {
 			t.Fatalf("publish: %v", err)
 		}
 	}
-	// Nothing committed yet: offset 0 is not below committed.
-	if _, err := b.Ack(ctx, "g", "orders", 0, []uint64{0}); !errors.Is(err, ErrInvalidAckOffset) {
-		t.Fatalf("ack before fetch err = %v, want ErrInvalidAckOffset", err)
+	// ACK before any FETCH/ownership is rejected as not the partition owner.
+	if _, err := b.Ack(ctx, "g", "orders", 0, []uint64{0}); !errors.Is(err, ErrNotPartitionOwner) {
+		t.Fatalf("ack before fetch err = %v, want ErrNotPartitionOwner", err)
 	}
 
 	res, err := b.Fetch(ctx, "g", "orders", 0, 10, 0, 0)
 	if err != nil || len(res.Messages) != 2 {
 		t.Fatalf("fetch len=%d err=%v", len(res.Messages), err)
 	}
-	committed, err := b.Ack(ctx, "g", "orders", 0, []uint64{0, 1})
+	committed, err := b.Ack(ctx, "g", "orders", 0, []uint64{0})
 	if err != nil {
 		t.Fatalf("Ack: %v", err)
 	}
-	if committed != 2 {
-		t.Fatalf("committed = %d, want 2", committed)
+	if committed != 1 {
+		t.Fatalf("committed = %d, want 1", committed)
 	}
 	// Re-acknowledging an already committed offset is idempotent.
 	committed, err = b.Ack(ctx, "g", "orders", 0, []uint64{0})
-	if err != nil || committed != 2 {
+	if err != nil || committed != 1 {
 		t.Fatalf("idempotent ack committed=%d err=%v", committed, err)
 	}
-	// Offset at the committed cursor is not an in-flight offset.
+	// Offset at the current committed cursor is not in flight anymore only if
+	// it was never fetched; offset 2 is beyond the high watermark.
 	if _, err := b.Ack(ctx, "g", "orders", 0, []uint64{2}); !errors.Is(err, ErrInvalidAckOffset) {
-		t.Fatalf("ack current offset err = %v, want ErrInvalidAckOffset", err)
+		t.Fatalf("ack beyond high watermark err = %v, want ErrInvalidAckOffset", err)
 	}
-	if _, err := b.Ack(ctx, "other", "orders", 0, []uint64{0}); !errors.Is(err, ErrInvalidAckOffset) {
-		t.Fatalf("ack empty group err = %v, want ErrInvalidAckOffset", err)
+	// Offset 1 is still in flight; acking it advances the committed watermark.
+	committed, err = b.Ack(ctx, "g", "orders", 0, []uint64{1})
+	if err != nil || committed != 2 {
+		t.Fatalf("ack second committed=%d err=%v, want 2", committed, err)
+	}
+	// A different group has no owner and cannot ACK.
+	if _, err := b.Ack(ctx, "other", "orders", 0, []uint64{0}); !errors.Is(err, ErrNotPartitionOwner) {
+		t.Fatalf("ack foreign group err = %v, want ErrNotPartitionOwner", err)
+	}
+	if _, err := b.Ack(ctx, "g", "orders", 0, nil); !errors.Is(err, ErrInvalidAckOffset) {
+		t.Fatalf("ack empty batch err = %v, want ErrInvalidAckOffset", err)
 	}
 }
 
@@ -472,8 +496,17 @@ func TestConcurrentPublishSinglePartition(t *testing.T) {
 
 func TestConcurrentFetchSameGroupNoDuplicates(t *testing.T) {
 	ctx := context.Background()
-	b := startTestBroker(t, 1)
 	const total = 200
+	cfg := testConfig(t)
+	cfg.Consumer.MaxInflight = total
+	b := newTestBroker(t, cfg)
+	if err := b.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Shutdown(ctx) })
+	if err := b.CreateTopic(ctx, "orders", 1); err != nil {
+		t.Fatalf("CreateTopic: %v", err)
+	}
 	for i := 0; i < total; i++ {
 		if _, err := b.PublishMessage(ctx, "orders", 0, &model.Message{Value: []byte("x")}); err != nil {
 			t.Fatalf("publish: %v", err)
@@ -494,10 +527,25 @@ func TestConcurrentFetchSameGroupNoDuplicates(t *testing.T) {
 					errs <- err
 					return
 				}
+				if len(out.Messages) == 0 {
+					if out.CommittedOffset >= total {
+						return
+					}
+					time.Sleep(100 * time.Microsecond)
+					continue
+				}
+				batch := make([]uint64, 0, len(out.Messages))
 				for _, m := range out.Messages {
 					results <- m.Offset
+					batch = append(batch, m.Offset)
 				}
-				if out.CommittedOffset >= total {
+				committed, err := b.Ack(ctx, "g", "orders", 0, batch)
+				if err != nil {
+					errs <- err
+					return
+				}
+				if committed >= total {
+					// Drain any remaining empty checks once the group is complete.
 					return
 				}
 			}
