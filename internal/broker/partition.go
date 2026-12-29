@@ -2,6 +2,7 @@ package broker
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -23,7 +24,7 @@ type Partition struct {
 	notifyCh chan struct{} // closed and replaced on every successful append
 }
 
-func newPartition(topic string, id int32, cfg config.Config) (*Partition, error) {
+func newPartition(topic string, id int32, cfg config.Config, logger *slog.Logger) (*Partition, error) {
 	dir := storage.PartitionDir(cfg.Broker.DataDir, topic, id)
 	log, err := storage.OpenPartitionLog(storage.LogOptions{
 		Dir:            dir,
@@ -33,6 +34,9 @@ func newPartition(topic string, id int32, cfg config.Config) (*Partition, error)
 		SyncPolicy:     cfg.Storage.SyncPolicy,
 		FlushInterval:  cfg.Storage.FlushInterval.Std(),
 		BatchSize:      cfg.Producer.BatchSize,
+		Logger:         logger,
+		Topic:          topic,
+		Partition:      id,
 	})
 	if err != nil {
 		return nil, err

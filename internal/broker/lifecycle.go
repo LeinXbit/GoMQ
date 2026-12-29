@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/storage"
 )
@@ -14,6 +15,7 @@ func (b *Broker) Start(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	recoveryStart := time.Now()
 
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -64,7 +66,7 @@ func (b *Broker) Start(ctx context.Context) error {
 			closeOpened()
 			return fail(fmt.Errorf("prepare topic %q: %w", meta.Name, err))
 		}
-		t, err := newTopic(meta, b.cfg)
+		t, err := newTopic(meta, b.cfg, b.log)
 		if err != nil {
 			closeOpened()
 			return fail(fmt.Errorf("open topic %q: %w", meta.Name, err))
@@ -74,7 +76,7 @@ func (b *Broker) Start(ctx context.Context) error {
 
 	b.topics = topics
 	b.state = StateRunning
-	b.log.Info("broker started", "topics", len(topics))
+	b.log.Info("broker started", "topics", len(topics), "recovery_duration", time.Since(recoveryStart))
 	return nil
 }
 

@@ -122,7 +122,7 @@ func (b *Broker) CreateTopic(ctx context.Context, name string, partitions int) e
 		return fmt.Errorf("create topic directories: %w", err)
 	}
 
-	t, err := newTopic(meta, b.cfg)
+	t, err := newTopic(meta, b.cfg, b.log)
 	if err != nil {
 		if rbErr := storage.SaveTopics(b.cfg.Broker.DataDir, previous); rbErr != nil {
 			b.log.Error("failed to roll back topic metadata", "topic", name, "error", rbErr)

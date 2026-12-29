@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 
 	"github.com/LeinXbit/GoMQ/internal/config"
@@ -48,12 +49,12 @@ type Topic struct {
 	rr         atomic.Uint32
 }
 
-func newTopic(meta model.Topic, cfg config.Config) (*Topic, error) {
+func newTopic(meta model.Topic, cfg config.Config, logger *slog.Logger) (*Topic, error) {
 	count := int(meta.PartitionCount)
 	parts := make([]*Partition, 0, count)
 	byID := make(map[int32]*Partition, count)
 	for id := 0; id < count; id++ {
-		p, err := newPartition(meta.Name, int32(id), cfg)
+		p, err := newPartition(meta.Name, int32(id), cfg, logger)
 		if err != nil {
 			for _, opened := range parts {
 				_ = opened.close(context.Background())
