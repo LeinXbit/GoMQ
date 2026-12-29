@@ -273,11 +273,16 @@ func verifyAllMessages(t *testing.T, addr string, round int, acked map[string]st
 			t.Fatalf("round %d: Fetch: %v", round, err)
 		}
 		lastHW = res.HighWatermark
+		if len(res.Messages) == 0 {
+			break
+		}
+		offsetsToAck := make([]uint64, 0, len(res.Messages))
 		for _, m := range res.Messages {
 			if m.Offset != nextOffset {
 				t.Fatalf("round %d: recovered offset %d, want contiguous %d", round, m.Offset, nextOffset)
 			}
 			nextOffset++
+			offsetsToAck = append(offsetsToAck, m.Offset)
 			id := string(m.MessageID)
 			if string(m.Value) != id {
 				t.Fatalf("round %d: offset %d value %q does not match message ID %q", round, m.Offset, m.Value, id)
@@ -287,8 +292,12 @@ func verifyAllMessages(t *testing.T, addr string, round int, acked map[string]st
 			}
 			seen[id] = m.Offset
 		}
-		if len(res.Messages) == 0 || res.CommittedOffset >= res.HighWatermark {
-			break
+		committed, err := cl.Ack(ctx, group, "orders", 0, offsetsToAck)
+		if err != nil {
+			t.Fatalf("round %d: Ack: %v", round, err)
+		}
+		if committed != nextOffset {
+			t.Fatalf("round %d: committed offset %d after acking %d messages, want %d", round, committed, len(offsetsToAck), nextOffset)
 		}
 	}
 	if nextOffset != lastHW {

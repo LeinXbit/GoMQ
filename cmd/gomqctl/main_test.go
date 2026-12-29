@@ -131,7 +131,7 @@ func TestPingPublishFetchEndToEnd(t *testing.T) {
 	}
 	out := stdout.String()
 	for _, want := range []string{
-		"committed=1 high_watermark=1 count=1",
+		"committed=0 high_watermark=1 count=1",
 		`offset=0`,
 		`key="k1" value="hello-cli"`,
 		`headers=env=test,trace=abc`,
@@ -141,17 +141,19 @@ func TestPingPublishFetchEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Empty fetch prints zero messages.
+	// The CLI fetch command does not ACK; when its connection closes ownership
+	// is released and the unacknowledged message is redelivered to the next
+	// consumer in the same group (at-least-once).
 	stdout.Reset()
 	stderr.Reset()
 	code = run([]string{
 		"fetch", "-addr", addr, "-group", "cli-group", "-topic", "orders", "-partition", "0", "-max", "10",
 	}, &stdout, &stderr)
 	if code != 0 {
-		t.Fatalf("empty fetch code = %d, stderr=%s", code, stderr.String())
+		t.Fatalf("second fetch code = %d, stderr=%s", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "committed=1 high_watermark=1 count=0") {
-		t.Fatalf("empty fetch stdout = %q", stdout.String())
+	if !strings.Contains(stdout.String(), "committed=0 high_watermark=1 count=1") {
+		t.Fatalf("second fetch stdout = %q, want redelivery count=1 committed=0", stdout.String())
 	}
 }
 
