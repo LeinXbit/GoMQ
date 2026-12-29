@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -40,6 +41,10 @@ type LogOptions struct {
 	SyncPolicy     string
 	FlushInterval  time.Duration
 	BatchSize      int
+	// Optional observability context used by recovery logging.
+	Logger    *slog.Logger
+	Topic     string
+	Partition int32
 }
 
 // AppendResult is the persisted identification of an appended record.
@@ -97,10 +102,24 @@ type PartitionLog struct {
 }
 
 // OpenPartitionLog opens or creates a partition WAL directory, scans and
-// validates existing segments, validates/rebuilds sparse indexes, and starts
-// the partition writer goroutine.
-func OpenPartitionLog(opts LogOptions) (*PartitionLog, error) {
+// validates existing segments, repairs a legal incomplete tail in the last
+// segment, validates/rebuilds sparse indexes, logs recovery statistics, and
+// starts the partition writer goroutine.
+func OpenPartitionLog(opts LogOptions) (_ *PartitionLog, err error) {
+	recoveryStart := time.Now()
 	opts = normalizeLogOptions(opts)
+	if opts.Logger != nil {
+		defer func() {
+			if err != nil {
+				opts.Logger.Error("partition log recovery failed",
+					"topic", opts.Topic,
+					"partition", opts.Partition,
+					"error", err,
+					"recovery_duration", time.Since(recoveryStart),
+				)
+			}
+		}()
+	}
 	if err := validateLogOptions(opts); err != nil {
 		return nil, err
 	}
@@ -113,24 +132,35 @@ func OpenPartitionLog(opts LogOptions) (*PartitionLog, error) {
 	}
 	var (
 		nextOffset         uint64
+		totalRecords       uint64
+		truncatedBytes     int64
+		indexesRebuilt     int
 		segments                 = make([]SegmentInfo, 0, len(ids))
 		activeLastIndexPos int64 = -1
 	)
 	for i, id := range ids {
 		logPath := segmentLogPath(opts.Dir, id)
-		info, canonical, err := scanSegmentFile(logPath, id, opts.MaxMessageSize, opts.IndexInterval, nextOffset)
+		isLast := i == len(ids)-1
+		scan, err := scanSegmentFile(logPath, id, isLast, opts.MaxMessageSize, opts.IndexInterval, nextOffset)
 		if err != nil {
 			return nil, fmt.Errorf("open partition log %q: %w", opts.Dir, err)
 		}
-		isLast := i == len(ids)-1
+		info := scan.Info
+		if scan.TruncatedBytes > 0 {
+			truncatedBytes += scan.TruncatedBytes
+		}
 		if info.RecordCount == 0 && !isLast {
 			return nil, fmt.Errorf("%w: empty non-last segment %06d", ErrCorruptStorage, id)
 		}
-		lastPos, err := ensureSegmentIndex(opts.Dir, info, canonical, opts.MaxMessageSize)
+		lastPos, rebuilt, err := ensureSegmentIndex(opts.Dir, info, scan.Index, opts.MaxMessageSize)
 		if err != nil {
 			return nil, fmt.Errorf("open partition log %q: segment %06d index: %w", opts.Dir, id, err)
 		}
+		if rebuilt {
+			indexesRebuilt++
+		}
 		segments = append(segments, info)
+		totalRecords += info.RecordCount
 		if info.RecordCount > 0 {
 			nextOffset = info.LastOffset + 1
 		}
@@ -158,6 +188,18 @@ func OpenPartitionLog(opts LogOptions) (*PartitionLog, error) {
 			return nil, fmt.Errorf("open partition log %q: active segment %06d: %w", opts.Dir, last.ID, err)
 		}
 		l.active = sw
+	}
+	if len(ids) > 0 && opts.Logger != nil {
+		opts.Logger.Info("partition log recovered",
+			"topic", opts.Topic,
+			"partition", opts.Partition,
+			"segments", len(segments),
+			"records", totalRecords,
+			"next_offset", nextOffset,
+			"truncated_bytes", truncatedBytes,
+			"indexes_rebuilt", indexesRebuilt,
+			"recovery_duration", time.Since(recoveryStart),
+		)
 	}
 	go l.run()
 	return l, nil

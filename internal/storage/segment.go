@@ -98,36 +98,46 @@ func listSegmentIDs(dir string) ([]uint64, error) {
 	return ids, nil
 }
 
-// scanSegmentFile reads and verifies every record of a segment. It returns
-// the segment metadata and the canonical sparse index entries that would be
-// generated for indexInterval from position 0.
-func scanSegmentFile(logPath string, id uint64, maxMessageSize, indexInterval int64, expectedStart uint64) (SegmentInfo, []IndexEntry, error) {
-	f, err := os.Open(logPath)
+type segmentScanResult struct {
+	Info           SegmentInfo
+	Index          []IndexEntry
+	TruncatedBytes int64
+}
+
+// scanSegmentFile reads and verifies every record of a segment. For the last
+// segment, a physically incomplete record tail (including a torn prefix) is
+// truncated back to the last complete record boundary and fsynced. Any
+// corruption, or an incomplete record in a non-last segment, fails fast.
+// It returns the segment metadata, the canonical sparse index entries that
+// would be generated for indexInterval from position 0, and recovery details.
+func scanSegmentFile(logPath string, id uint64, isLast bool, maxMessageSize, indexInterval int64, expectedStart uint64) (segmentScanResult, error) {
+	f, err := os.OpenFile(logPath, os.O_RDWR, 0)
 	if err != nil {
-		return SegmentInfo{}, nil, fmt.Errorf("open segment %q: %w", filepath.Base(logPath), err)
+		return segmentScanResult{}, fmt.Errorf("open segment %q: %w", filepath.Base(logPath), err)
 	}
 	defer f.Close()
 	stat, err := f.Stat()
 	if err != nil {
-		return SegmentInfo{}, nil, fmt.Errorf("stat segment %q: %w", filepath.Base(logPath), err)
+		return segmentScanResult{}, fmt.Errorf("stat segment %q: %w", filepath.Base(logPath), err)
 	}
 	if stat.Size() == 0 {
-		return SegmentInfo{
+		return segmentScanResult{Info: SegmentInfo{
 			ID:         id,
 			BaseOffset: expectedStart,
 			LastOffset: expectedStart,
 			Size:       0,
-		}, nil, nil
+		}}, nil
 	}
 
 	br := bufio.NewReaderSize(f, 64*1024)
 	var (
-		pos          int64
-		expected     = expectedStart
-		count        uint64
-		base, last   uint64
-		entries      []IndexEntry
-		lastIndexPos int64 = -1
+		pos            int64
+		expected       = expectedStart
+		count          uint64
+		base, last     uint64
+		entries        []IndexEntry
+		lastIndexPos   int64 = -1
+		truncatedBytes int64
 	)
 	for {
 		rec, n, err := ReadRecord(br, maxMessageSize)
@@ -135,10 +145,26 @@ func scanSegmentFile(logPath string, id uint64, maxMessageSize, indexInterval in
 			break
 		}
 		if err != nil {
-			return SegmentInfo{}, nil, fmt.Errorf("%w: segment %s at byte %d: %w", ErrCorruptStorage, filepath.Base(logPath), pos, err)
+			if isLast && errors.Is(err, ErrIncompleteRecord) && !errors.Is(err, ErrCorruptRecord) {
+				// Legal incomplete tail: only physically incomplete bytes at the
+				// absolute end of the last segment are repaired.
+				if err := f.Truncate(pos); err != nil {
+					return segmentScanResult{}, fmt.Errorf("truncate incomplete tail of segment %s at byte %d: %w", filepath.Base(logPath), pos, err)
+				}
+				if err := fileSyncHook(f); err != nil {
+					return segmentScanResult{}, fmt.Errorf("sync truncated segment %s at byte %d: %w", filepath.Base(logPath), pos, err)
+				}
+				truncatedBytes = stat.Size() - pos
+				break
+			}
+			if errors.Is(err, ErrIncompleteRecord) && !isLast {
+				return segmentScanResult{}, fmt.Errorf("%w: %w: segment %s at byte %d: incomplete record in non-last segment: %w",
+					ErrCorruptStorage, ErrCorruptRecord, filepath.Base(logPath), pos, err)
+			}
+			return segmentScanResult{}, fmt.Errorf("%w: segment %s at byte %d: %w", ErrCorruptStorage, filepath.Base(logPath), pos, err)
 		}
 		if rec.Offset != expected {
-			return SegmentInfo{}, nil, fmt.Errorf("%w: segment %s at byte %d: offset %d, want %d", ErrCorruptStorage, filepath.Base(logPath), pos, rec.Offset, expected)
+			return segmentScanResult{}, fmt.Errorf("%w: segment %s at byte %d: offset %d, want %d", ErrCorruptStorage, filepath.Base(logPath), pos, rec.Offset, expected)
 		}
 		if count == 0 {
 			base = rec.Offset
@@ -151,20 +177,37 @@ func scanSegmentFile(logPath string, id uint64, maxMessageSize, indexInterval in
 		count++
 		pos += int64(n)
 		if expected == ^uint64(0) {
-			return SegmentInfo{}, nil, fmt.Errorf("%w: segment %s offset overflow", ErrCorruptStorage, filepath.Base(logPath))
+			return segmentScanResult{}, fmt.Errorf("%w: segment %s offset overflow", ErrCorruptStorage, filepath.Base(logPath))
 		}
 		expected++
 	}
-	if pos != stat.Size() {
-		return SegmentInfo{}, nil, fmt.Errorf("%w: segment %s scanned %d bytes, file size %d", ErrCorruptStorage, filepath.Base(logPath), pos, stat.Size())
+	if truncatedBytes == 0 {
+		if pos != stat.Size() {
+			return segmentScanResult{}, fmt.Errorf("%w: segment %s scanned %d bytes, file size %d", ErrCorruptStorage, filepath.Base(logPath), pos, stat.Size())
+		}
 	}
-	return SegmentInfo{
-		ID:          id,
-		BaseOffset:  base,
-		LastOffset:  last,
-		RecordCount: count,
-		Size:        pos,
-	}, entries, nil
+	if count == 0 {
+		return segmentScanResult{
+			Info: SegmentInfo{
+				ID:         id,
+				BaseOffset: expectedStart,
+				LastOffset: expectedStart,
+				Size:       0,
+			},
+			TruncatedBytes: truncatedBytes,
+		}, nil
+	}
+	return segmentScanResult{
+		Info: SegmentInfo{
+			ID:          id,
+			BaseOffset:  base,
+			LastOffset:  last,
+			RecordCount: count,
+			Size:        pos,
+		},
+		Index:          entries,
+		TruncatedBytes: truncatedBytes,
+	}, nil
 }
 
 // peekRecordOffset validates the fixed record prefix at pos and returns the
@@ -238,24 +281,25 @@ func validateIndexEntries(logPath string, info SegmentInfo, entries []IndexEntry
 
 // ensureSegmentIndex validates the existing index and atomically rebuilds it
 // from canonical entries when missing, corrupt, or inconsistent.
-// It returns the position of the last index entry (or -1 for an empty index).
-func ensureSegmentIndex(dir string, info SegmentInfo, canonical []IndexEntry, maxMessageSize int64) (int64, error) {
+// It returns the position of the last index entry (or -1 for an empty index)
+// and whether a rebuild was performed.
+func ensureSegmentIndex(dir string, info SegmentInfo, canonical []IndexEntry, maxMessageSize int64) (int64, bool, error) {
 	idxPath := segmentIndexPath(dir, info.ID)
 	logPath := segmentLogPath(dir, info.ID)
 	if data, err := os.ReadFile(idxPath); err == nil {
 		if entries, parseErr := parseIndexFile(data); parseErr == nil {
 			if validateErr := validateIndexEntries(logPath, info, entries, maxMessageSize); validateErr == nil {
-				return lastIndexPosition(entries), nil
+				return lastIndexPosition(entries), false, nil
 			}
 		}
 	}
 	if info.RecordCount > 0 && len(canonical) == 0 {
-		return -1, fmt.Errorf("%w: cannot rebuild index for segment %06d without entries", ErrCorruptStorage, info.ID)
+		return -1, false, fmt.Errorf("%w: cannot rebuild index for segment %06d without entries", ErrCorruptStorage, info.ID)
 	}
 	if err := writeIndexAtomic(idxPath, canonical); err != nil {
-		return -1, err
+		return -1, false, err
 	}
-	return lastIndexPosition(canonical), nil
+	return lastIndexPosition(canonical), true, nil
 }
 
 // lookupIndexPosition returns the byte position of the latest sparse index

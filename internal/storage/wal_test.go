@@ -292,10 +292,11 @@ func TestSparseIndexRebuildOnOpen(t *testing.T) {
 	var expectedStart uint64
 	for _, s := range reopened.Segments() {
 		logPath := segmentLogPath(opts.Dir, s.ID)
-		info, canonical, err := scanSegmentFile(logPath, s.ID, opts.MaxMessageSize, opts.IndexInterval, expectedStart)
+		scan, err := scanSegmentFile(logPath, s.ID, s.ID == reopened.Segments()[len(reopened.Segments())-1].ID, opts.MaxMessageSize, opts.IndexInterval, expectedStart)
 		if err != nil {
 			t.Fatalf("scan segment %06d: %v", s.ID, err)
 		}
+		canonical := scan.Index
 		data, err := os.ReadFile(segmentIndexPath(opts.Dir, s.ID))
 		if err != nil {
 			t.Fatalf("read rebuilt index %06d: %v", s.ID, err)
@@ -307,7 +308,7 @@ func TestSparseIndexRebuildOnOpen(t *testing.T) {
 		if !reflect.DeepEqual(entries, canonical) || !bytes.Equal(data, encodeIndexFile(canonical)) {
 			t.Fatalf("segment %06d rebuilt index = %+v, canonical = %+v", s.ID, entries, canonical)
 		}
-		expectedStart = info.LastOffset + 1
+		expectedStart = scan.Info.LastOffset + 1
 	}
 }
 
@@ -365,7 +366,7 @@ func TestOpenFailsOnCorruptedStorage(t *testing.T) {
 			t.Fatalf("Open error = %v, want ErrCorruptStorage + ErrCorruptRecord", err)
 		}
 	})
-	t.Run("truncated tail record", func(t *testing.T) {
+	t.Run("invalid length at tail", func(t *testing.T) {
 		opts := testLogOptions(t)
 		createClosedLog(t, opts, []Record{fixedRecord(0), fixedRecord(1)})
 		logPath := segmentLogPath(opts.Dir, 1)
@@ -373,15 +374,25 @@ func TestOpenFailsOnCorruptedStorage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Truncate(logPath, st.Size()-3); err != nil {
+		// Corrupt the Length field of the trailing record while keeping the
+		// prefix complete; this must be rejected rather than truncated.
+		f, err := os.OpenFile(logPath, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.WriteAt([]byte{0, 0, 0, 1}, st.Size()-100+7); err != nil {
+			_ = f.Close()
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
 			t.Fatal(err)
 		}
 		_, err = OpenPartitionLog(opts)
-		if !errors.Is(err, ErrCorruptStorage) || !errors.Is(err, ErrIncompleteRecord) {
-			t.Fatalf("Open error = %v, want ErrCorruptStorage + ErrIncompleteRecord", err)
+		if !errors.Is(err, ErrCorruptStorage) || !errors.Is(err, ErrCorruptRecord) {
+			t.Fatalf("Open error = %v, want ErrCorruptStorage + ErrCorruptRecord", err)
 		}
-		if !strings.Contains(err.Error(), "000001.log") {
-			t.Fatalf("Open error lacks segment name: %v", err)
+		if !strings.Contains(err.Error(), "000001.log") || !strings.Contains(err.Error(), "byte 100") {
+			t.Fatalf("Open error lacks segment/position: %v", err)
 		}
 	})
 	t.Run("offset discontinuity", func(t *testing.T) {

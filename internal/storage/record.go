@@ -290,6 +290,22 @@ func ReadRecord(r io.Reader, maxMessageSize int64) (Record, int, error) {
 			return Record{}, 0, io.EOF
 		}
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+			// The tail may be a physically torn prefix. Validate every field that
+			// is fully present so a corrupt prefix is never misclassified as a
+			// repairable incomplete tail.
+			if n >= 4 {
+				if magic := binary.BigEndian.Uint32(prefix[0:4]); magic != RecordMagic {
+					return Record{}, 0, fmt.Errorf("%w: invalid magic 0x%08x in partial prefix", ErrCorruptRecord, magic)
+				}
+			}
+			if n >= 5 && prefix[4] != RecordVersion {
+				return Record{}, 0, fmt.Errorf("%w: unsupported version %d in partial prefix", ErrCorruptRecord, prefix[4])
+			}
+			if n >= 7 {
+				if flags := binary.BigEndian.Uint16(prefix[5:7]); flags != 0 {
+					return Record{}, 0, fmt.Errorf("%w: non-zero flags 0x%04x in partial prefix", ErrCorruptRecord, flags)
+				}
+			}
 			return Record{}, 0, fmt.Errorf("%w: truncated record prefix (%d of %d bytes)", ErrIncompleteRecord, n, RecordPrefixSize)
 		}
 		return Record{}, 0, err
