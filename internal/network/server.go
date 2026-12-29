@@ -9,6 +9,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/broker"
@@ -31,6 +32,7 @@ type Server struct {
 
 	mu           sync.Mutex
 	ln           net.Listener
+	nextSession  atomic.Uint64
 	conns        map[*conn]struct{}
 	sessions     map[string]*conn // ClientID -> active connection (for fencing)
 	started      bool
@@ -186,6 +188,7 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			cn.serve()
 			cn.close()
 			s.removeConn(cn)
+			s.broker.ReleaseSession(cn.sessionID)
 		}()
 	}
 }

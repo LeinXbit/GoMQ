@@ -17,10 +17,11 @@ import (
 )
 
 type conn struct {
-	srv    *Server
-	nc     net.Conn
-	ctx    context.Context
-	cancel context.CancelFunc
+	srv       *Server
+	nc        net.Conn
+	ctx       context.Context
+	cancel    context.CancelFunc
+	sessionID uint64
 
 	// clientID and closed are guarded by srv.mu.
 	clientID string
@@ -35,7 +36,11 @@ type session struct {
 
 func newConn(s *Server, nc net.Conn) *conn {
 	ctx, cancel := context.WithCancel(s.ctx)
-	return &conn{srv: s, nc: nc, ctx: ctx, cancel: cancel}
+	return &conn{srv: s, nc: nc, ctx: ctx, cancel: cancel, sessionID: s.nextSession.Add(1)}
+}
+
+func (c *conn) brokerContext(sess *session) context.Context {
+	return broker.WithClientSession(c.ctx, c.sessionID, sess.clientID)
 }
 
 // close is idempotent and safe to call from any goroutine.
@@ -160,6 +165,18 @@ func (c *conn) handleFrame(sess *session, f *protocol.Frame) (*protocol.Frame, b
 
 	switch f.Command {
 	case protocol.CmdHeartbeat:
+		hctx := c.brokerContext(sess)
+		if err := c.srv.broker.Heartbeat(hctx); err != nil {
+			if errors.Is(err, context.Canceled) {
+				return nil, true
+			}
+			status := statusForError(err)
+			msg := err.Error()
+			if status == protocol.StatusInternalError {
+				msg = "internal error"
+			}
+			return protocol.NewResponse(f, errEnvelope(status, msg)), false
+		}
 		payload, err := protocol.EncodeHeartbeatResponse(protocol.HeartbeatResponse{ServerTimeMs: time.Now().UnixMilli()})
 		if err != nil {
 			return protocol.NewResponse(f, errEnvelope(protocol.StatusInternalError, "encode response failed")), false
@@ -170,10 +187,10 @@ func (c *conn) handleFrame(sess *session, f *protocol.Frame) (*protocol.Frame, b
 		return c.handlePublish(f), false
 
 	case protocol.CmdFetch:
-		return c.handleFetch(f)
+		return c.handleFetch(f, sess)
 
 	case protocol.CmdAck:
-		return c.handleAck(f)
+		return c.handleAck(f, sess)
 
 	case protocol.CmdNack:
 		return protocol.NewResponse(f, errEnvelope(protocol.StatusNotImplemented, "NACK will be implemented in S6")), false
@@ -199,6 +216,7 @@ func (c *conn) handleConnect(sess *session, f *protocol.Frame) ([]byte, error) {
 	}
 
 	fenced := c.srv.registerSession(c, req.ClientID)
+	c.srv.broker.AttachClientSession(req.ClientID, c.sessionID)
 	if fenced {
 		c.srv.log.Info("session fenced previous connection", "client_id", req.ClientID)
 	}
@@ -324,7 +342,7 @@ func headersSize(headers []protocol.Header) int64 {
 	return n
 }
 
-func (c *conn) handleFetch(f *protocol.Frame) (*protocol.Frame, bool) {
+func (c *conn) handleFetch(f *protocol.Frame, sess *session) (*protocol.Frame, bool) {
 	req, err := protocol.DecodeFetchRequest(f.Body)
 	if err != nil {
 		return protocol.NewResponse(f, errEnvelope(protocol.StatusInvalidRequest, "invalid FETCH body: "+err.Error())), false
@@ -355,7 +373,7 @@ func (c *conn) handleFetch(f *protocol.Frame) (*protocol.Frame, bool) {
 		maxBytes = int64(req.MaxBytes)
 	}
 
-	outcome, err := c.srv.broker.Fetch(c.ctx, req.Group, req.Topic, req.Partition, maxCount, maxBytes, wait)
+	outcome, err := c.srv.broker.Fetch(c.brokerContext(sess), req.Group, req.Topic, req.Partition, maxCount, maxBytes, wait)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, true
@@ -395,12 +413,12 @@ func (c *conn) handleFetch(f *protocol.Frame) (*protocol.Frame, bool) {
 	return protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload}), false
 }
 
-func (c *conn) handleAck(f *protocol.Frame) (*protocol.Frame, bool) {
+func (c *conn) handleAck(f *protocol.Frame, sess *session) (*protocol.Frame, bool) {
 	req, err := protocol.DecodeAckRequest(f.Body)
 	if err != nil {
 		return protocol.NewResponse(f, errEnvelope(protocol.StatusInvalidRequest, "invalid ACK body: "+err.Error())), false
 	}
-	committed, err := c.srv.broker.Ack(c.ctx, req.Group, req.Topic, req.Partition, req.Offsets)
+	committed, err := c.srv.broker.Ack(c.brokerContext(sess), req.Group, req.Topic, req.Partition, req.Offsets)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, true
@@ -453,6 +471,10 @@ func statusForError(err error) protocol.Status {
 		return protocol.StatusInvalidPartition
 	case errors.Is(err, broker.ErrInvalidAckOffset):
 		return protocol.StatusInvalidAckOffset
+	case errors.Is(err, broker.ErrPartitionOwnedByOther):
+		return protocol.StatusPartitionOwnedByOther
+	case errors.Is(err, broker.ErrNotPartitionOwner):
+		return protocol.StatusNotPartitionOwner
 	case errors.Is(err, broker.ErrMessageTooLarge):
 		return protocol.StatusMessageTooLarge
 	case errors.Is(err, broker.ErrStorageFailure):

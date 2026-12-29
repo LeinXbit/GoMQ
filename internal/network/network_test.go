@@ -250,8 +250,8 @@ func TestDemo1TwoIndependentClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch 1: %v", err)
 	}
-	if first.CommittedOffset != 2 || first.HighWatermark != 3 || len(first.Messages) != 2 {
-		t.Fatalf("first fetch = committed %d hw %d len %d", first.CommittedOffset, first.HighWatermark, len(first.Messages))
+	if first.CommittedOffset != 0 || first.HighWatermark != 3 || len(first.Messages) != 2 {
+		t.Fatalf("first fetch = committed %d hw %d len %d, want 0/3/2", first.CommittedOffset, first.HighWatermark, len(first.Messages))
 	}
 	t.Logf("Demo 1: fetch 1 -> committed=%d high_watermark=%d messages=%d", first.CommittedOffset, first.HighWatermark, len(first.Messages))
 	m0 := first.Messages[0]
@@ -274,7 +274,7 @@ func TestDemo1TwoIndependentClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch 2: %v", err)
 	}
-	if second.CommittedOffset != 3 || second.HighWatermark != 3 || len(second.Messages) != 1 || second.Messages[0].Offset != 2 {
+	if second.CommittedOffset != 0 || second.HighWatermark != 3 || len(second.Messages) != 1 || second.Messages[0].Offset != 2 {
 		t.Fatalf("second fetch = %+v", second)
 	}
 	if len(second.Messages[0].Value) != 0 {
@@ -285,8 +285,8 @@ func TestDemo1TwoIndependentClients(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Fetch 3: %v", err)
 	}
-	if len(third.Messages) != 0 || third.CommittedOffset != 3 || third.HighWatermark != 3 {
-		t.Fatalf("third fetch = %+v", third)
+	if len(third.Messages) != 0 || third.CommittedOffset != 0 || third.HighWatermark != 3 {
+		t.Fatalf("third fetch = %+v, want empty with committed 0 until ACK", third)
 	}
 
 	committed, err := consumer.Ack(ctx, "demo-group", "orders", 0, []uint64{0, 1, 2})
@@ -632,7 +632,8 @@ func TestHandshakeAndCommandState(t *testing.T) {
 	checkFetchStatus("missing topic", "g", "missing", 0, protocol.StatusTopicNotFound)
 	checkFetchStatus("invalid partition", "g", "orders", 99, protocol.StatusInvalidPartition)
 
-	// ACK validation: zero offsets is malformed, unissued offset is invalid.
+	// ACK validation: zero offsets is malformed; a session that never claimed
+	// partition ownership cannot ACK.
 	zeroAck := protocol.NewWriter()
 	zeroAck.WriteString("g")
 	zeroAck.WriteString("orders")
@@ -646,11 +647,11 @@ func TestHandshakeAndCommandState(t *testing.T) {
 	ackBody, _ := protocol.EncodeAckRequest(protocol.AckRequest{Group: "g", Topic: "orders", Partition: 0, Offsets: []uint64{0}})
 	writeFrame(t, raw, reqFrame(protocol.CmdAck, 42, ackBody))
 	r = readFrame(t, raw)
-	if env := envelopeOf(t, r); env.Status != protocol.StatusInvalidAckOffset {
-		t.Fatalf("ACK invalid offset status = %s, want INVALID_ACK_OFFSET", env.Status)
+	if env := envelopeOf(t, r); env.Status != protocol.StatusNotPartitionOwner {
+		t.Fatalf("ACK without ownership status = %s, want NOT_PARTITION_OWNER", env.Status)
 	}
 
-	// NACK is not implemented in S2.
+	// NACK is not implemented until S6.
 	nackBody, _ := protocol.EncodeNackRequest(protocol.NackRequest{Group: "g", Topic: "orders", Partition: 0, Offset: 0, ErrorMessage: "fail"})
 	writeFrame(t, raw, reqFrame(protocol.CmdNack, 43, nackBody))
 	r = readFrame(t, raw)
@@ -1066,8 +1067,8 @@ func TestLongPollNetwork(t *testing.T) {
 		if len(r.res.Messages) != 1 || string(r.res.Messages[0].Value) != "wake-up" {
 			t.Fatalf("waiting fetch = %+v", r.res)
 		}
-		if r.res.CommittedOffset != 1 || r.res.HighWatermark != 1 {
-			t.Fatalf("waiting fetch offsets = %+v", r.res)
+		if r.res.CommittedOffset != 0 || r.res.HighWatermark != 1 {
+			t.Fatalf("waiting fetch offsets = %+v, want committed 0 hw 1 before ACK", r.res)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("long-poll Fetch did not wake after publish")

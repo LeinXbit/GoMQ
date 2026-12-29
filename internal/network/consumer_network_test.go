@@ -1,0 +1,193 @@
+package network
+
+import (
+	"testing"
+	"time"
+
+	"github.com/LeinXbit/GoMQ/internal/config"
+	"github.com/LeinXbit/GoMQ/pkg/client"
+	"github.com/LeinXbit/GoMQ/pkg/protocol"
+)
+
+func TestConsumerNetworkOutOfOrderAckAndGroupIsolation(t *testing.T) {
+	_, _, addr := newTestServer(t, 1, nil)
+	ctx := sdkContext(t, 5*time.Second)
+	producer := dialSDK(t, addr, "net-ack-producer", client.RoleProducer)
+	consumerA := dialSDK(t, addr, "net-ack-consumer-a", client.RoleConsumer)
+	consumerB := dialSDK(t, addr, "net-ack-consumer-b", client.RoleConsumer)
+
+	for i := 0; i < 5; i++ {
+		if _, err := producer.Publish(ctx, "orders", 0, client.Message{Value: []byte("x")}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+
+	// Two groups consume the same topic independently, both starting at offset 0.
+	resA, err := consumerA.Fetch(ctx, "group-a", "orders", 0, 10, 0)
+	if err != nil || len(resA.Messages) != 5 || resA.CommittedOffset != 0 || resA.HighWatermark != 5 {
+		t.Fatalf("group-a first fetch = %+v err=%v", resA, err)
+	}
+	resB, err := consumerB.Fetch(ctx, "group-b", "orders", 0, 10, 0)
+	if err != nil || len(resB.Messages) != 5 || resB.CommittedOffset != 0 || resB.HighWatermark != 5 {
+		t.Fatalf("group-b first fetch = %+v err=%v", resB, err)
+	}
+
+	// Group-a: offsets 0✓ 1✓ 2✗ 3✓ 4✓ -> committed stays at 2 across TCP.
+	committed, err := consumerA.Ack(ctx, "group-a", "orders", 0, []uint64{0, 1, 3, 4})
+	if err != nil || committed != 2 {
+		t.Fatalf("group-a out-of-order Ack = %d, %v; want 2", committed, err)
+	}
+	// Group-b progress is independent and can advance all the way to 5.
+	committed, err = consumerB.Ack(ctx, "group-b", "orders", 0, []uint64{0, 1, 2, 3, 4})
+	if err != nil || committed != 5 {
+		t.Fatalf("group-b Ack = %d, %v; want 5", committed, err)
+	}
+	// Repeat ACK of an already acked (not yet committed) offset is idempotent.
+	if committed, err = consumerA.Ack(ctx, "group-a", "orders", 0, []uint64{3}); err != nil || committed != 2 {
+		t.Fatalf("group-a repeat Ack = %d, %v; want 2", committed, err)
+	}
+	// Filling the gap advances across the previously acked offsets.
+	if committed, err = consumerA.Ack(ctx, "group-a", "orders", 0, []uint64{2}); err != nil || committed != 5 {
+		t.Fatalf("group-a gap Ack = %d, %v; want 5", committed, err)
+	}
+	if committed, err = consumerB.Ack(ctx, "group-b", "orders", 0, []uint64{0}); err != nil || committed != 5 {
+		t.Fatalf("group-b idempotent Ack = %d, %v; want 5", committed, err)
+	}
+
+	// Another session in the same group cannot fetch/ack while A holds ownership.
+	_, err = consumerB.Fetch(ctx, "group-a", "orders", 0, 1, 0)
+	if se := statusError(t, err); se.Status != protocol.StatusPartitionOwnedByOther {
+		t.Fatalf("non-owner Fetch status = %s, want PARTITION_OWNED_BY_OTHER", se.Status)
+	}
+	_, err = consumerB.Ack(ctx, "group-a", "orders", 0, []uint64{0})
+	if se := statusError(t, err); se.Status != protocol.StatusNotPartitionOwner {
+		t.Fatalf("non-owner Ack status = %s, want NOT_PARTITION_OWNER", se.Status)
+	}
+	// Offsets beyond the high watermark remain invalid for the owner.
+	if _, err = consumerA.Ack(ctx, "group-a", "orders", 0, []uint64{5}); err == nil {
+		t.Fatal("Ack at high watermark succeeded")
+	} else if se := statusError(t, err); se.Status != protocol.StatusInvalidAckOffset {
+		t.Fatalf("Ack invalid status = %s, want INVALID_ACK_OFFSET", se.Status)
+	}
+}
+
+func TestConsumerNetworkDisconnectReleasesOwnershipAndRedelivers(t *testing.T) {
+	srv, _, addr := newTestServer(t, 1, func(cfg *config.Config) {
+		cfg.Consumer.VisibilityTimeout = config.Duration(2 * time.Second)
+	})
+	ctx := sdkContext(t, 5*time.Second)
+	producer := dialSDK(t, addr, "net-disc-producer", client.RoleProducer)
+	consumerA := dialSDK(t, addr, "net-disc-consumer-a", client.RoleConsumer)
+	consumerB := dialSDK(t, addr, "net-disc-consumer-b", client.RoleConsumer)
+
+	for i := 0; i < 3; i++ {
+		if _, err := producer.Publish(ctx, "orders", 0, client.Message{Value: []byte("x")}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	res, err := consumerA.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil || len(res.Messages) != 3 {
+		t.Fatalf("A fetch = %+v err=%v", res, err)
+	}
+	if committed, err := consumerA.Ack(ctx, "g", "orders", 0, []uint64{0}); err != nil || committed != 1 {
+		t.Fatalf("A ack 0 = %d, %v; want 1", committed, err)
+	}
+	// B is blocked while A owns the partition.
+	_, err = consumerB.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if se := statusError(t, err); se.Status != protocol.StatusPartitionOwnedByOther {
+		t.Fatalf("B fetch while owned status = %s, want PARTITION_OWNED_BY_OTHER", se.Status)
+	}
+
+	// Abruptly close A's TCP connection; unacked in-flight offsets 1 and 2 must
+	// be redelivered to B while committed offset 1 survives.
+	if err := consumerA.Close(); err != nil {
+		t.Fatalf("close A: %v", err)
+	}
+	waitFor(t, 2*time.Second, "A session released", func() bool {
+		return srv.ActiveSessions() == 2 // producer + consumerB
+	})
+	waitFor(t, 2*time.Second, "A connection released", func() bool {
+		return srv.ActiveConnections() == 2
+	})
+	res, err = consumerB.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil {
+		t.Fatalf("B fetch after A disconnect: %v", err)
+	}
+	if len(res.Messages) != 2 || res.Messages[0].Offset != 1 || res.Messages[1].Offset != 2 || res.CommittedOffset != 1 {
+		t.Fatalf("B redelivery = len %d committed %d, want offsets 1,2 committed 1", len(res.Messages), res.CommittedOffset)
+	}
+	if committed, err := consumerB.Ack(ctx, "g", "orders", 0, []uint64{1, 2}); err != nil || committed != 3 {
+		t.Fatalf("B ack = %d, %v; want 3", committed, err)
+	}
+}
+
+func TestConsumerNetworkFencingTransfersOwnership(t *testing.T) {
+	srv, _, addr := newTestServer(t, 1, nil)
+	ctx := sdkContext(t, 5*time.Second)
+	producer := dialSDK(t, addr, "net-fence-producer", client.RoleProducer)
+
+	for i := 0; i < 3; i++ {
+		if _, err := producer.Publish(ctx, "orders", 0, client.Message{Value: []byte("x")}); err != nil {
+			t.Fatalf("Publish %d: %v", i, err)
+		}
+	}
+	old := dialSDK(t, addr, "same-client-id", client.RoleConsumer)
+	res, err := old.Fetch(ctx, "g", "orders", 0, 2, 0)
+	if err != nil || len(res.Messages) != 2 {
+		t.Fatalf("old fetch = %+v err=%v", res, err)
+	}
+	// Out-of-order ACK held only in memory.
+	if committed, err := old.Ack(ctx, "g", "orders", 0, []uint64{1}); err != nil || committed != 0 {
+		t.Fatalf("old out-of-order ack = %d, %v; want 0", committed, err)
+	}
+
+	// Same ClientID reconnect fences the old TCP connection and transfers
+	// partition ownership to the new session.
+	newConn := dialSDK(t, addr, "same-client-id", client.RoleConsumer)
+	waitFor(t, 2*time.Second, "single active session for client id", func() bool {
+		return srv.ActiveSessions() == 2 // producer + new consumer
+	})
+	if _, err := old.Fetch(ctx, "g", "orders", 0, 2, 0); err == nil {
+		t.Fatal("fenced old connection Fetch succeeded")
+	}
+	res, err = newConn.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil {
+		t.Fatalf("new fetch: %v", err)
+	}
+	if len(res.Messages) != 3 || res.Messages[0].Offset != 0 || res.Messages[2].Offset != 2 || res.CommittedOffset != 0 {
+		t.Fatalf("new fetch = %+v, want redelivery of 0..2 with committed 0", res)
+	}
+	if committed, err := newConn.Ack(ctx, "g", "orders", 0, []uint64{0, 1, 2}); err != nil || committed != 3 {
+		t.Fatalf("new ack = %d, %v; want 3", committed, err)
+	}
+}
+
+func TestConsumerNetworkVisibilityRedelivery(t *testing.T) {
+	_, _, addr := newTestServer(t, 1, func(cfg *config.Config) {
+		cfg.Consumer.SessionTimeout = config.Duration(2 * time.Second)
+		cfg.Consumer.VisibilityTimeout = config.Duration(80 * time.Millisecond)
+	})
+	ctx := sdkContext(t, 5*time.Second)
+	producer := dialSDK(t, addr, "net-vis-producer", client.RoleProducer)
+	consumer := dialSDK(t, addr, "net-vis-consumer", client.RoleConsumer)
+
+	if _, err := producer.Publish(ctx, "orders", 0, client.Message{Value: []byte("v")}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	first, err := consumer.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil || len(first.Messages) != 1 || first.Messages[0].Offset != 0 {
+		t.Fatalf("first fetch = %+v err=%v", first, err)
+	}
+	second, err := consumer.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil || len(second.Messages) != 0 || second.CommittedOffset != 0 {
+		t.Fatalf("fetch within visibility = %+v err=%v", second, err)
+	}
+	time.Sleep(130 * time.Millisecond)
+	redelivered, err := consumer.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil || len(redelivered.Messages) != 1 || redelivered.Messages[0].Offset != 0 {
+		t.Fatalf("fetch after visibility expiry = %+v err=%v", redelivered, err)
+	}
+	if committed, err := consumer.Ack(ctx, "g", "orders", 0, []uint64{0}); err != nil || committed != 1 {
+		t.Fatalf("Ack = %d, %v; want 1", committed, err)
+	}
+}
