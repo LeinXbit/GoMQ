@@ -306,21 +306,60 @@ func ensureSegmentIndex(dir string, info SegmentInfo, canonical []IndexEntry, ma
 // entry with Offset <= target. The returned range is within maxSize bytes.
 // A missing/corrupt index returns ok=false; callers then scan from position 0.
 func lookupIndexPosition(idxPath string, target uint64, maxSize int64) (int64, bool) {
-	data, err := os.ReadFile(idxPath)
+	f, err := os.Open(idxPath)
 	if err != nil {
 		return 0, false
 	}
-	entries := parseIndexForRead(data, maxSize)
-	if len(entries) == 0 {
+	defer func() { _ = f.Close() }()
+
+	var header [IndexHeaderSize]byte
+	if _, err := io.ReadFull(f, header[:]); err != nil {
 		return 0, false
 	}
-	i := sort.Search(len(entries), func(i int) bool { return entries[i].Offset > target }) - 1
-	if i < 0 {
+	if err := decodeIndexHeader(header[:]); err != nil {
 		return 0, false
 	}
-	e := entries[i]
-	if e.Position >= uint64(maxSize) {
+	info, err := f.Stat()
+	if err != nil || info.Size() < IndexHeaderSize {
 		return 0, false
 	}
-	return int64(e.Position), true
+	count := int((info.Size() - IndexHeaderSize) / IndexEntrySize)
+	if count == 0 {
+		return 0, false
+	}
+
+	// Entries are strictly increasing in both Offset and Position, and the
+	// accepted range is a prefix bounded by Offset <= target and Position <
+	// maxSize. Binary search touches O(log n) fixed-size entries instead of
+	// reading and allocating the entire index on every FETCH.
+	var raw [IndexEntrySize]byte
+	readEntry := func(i int) (uint64, uint64, bool) {
+		off := int64(IndexHeaderSize + i*IndexEntrySize)
+		if _, err := f.ReadAt(raw[:], off); err != nil {
+			return 0, 0, false
+		}
+		return binary.BigEndian.Uint64(raw[0:8]), binary.BigEndian.Uint64(raw[8:16]), true
+	}
+	lo, hi := 0, count
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		offset, pos, ok := readEntry(mid)
+		if !ok {
+			return 0, false
+		}
+		inRange := offset <= target && (maxSize < 0 || pos < uint64(maxSize))
+		if inRange {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo == 0 {
+		return 0, false
+	}
+	_, pos, ok := readEntry(lo - 1)
+	if !ok {
+		return 0, false
+	}
+	return int64(pos), true
 }

@@ -32,6 +32,11 @@ var (
 	ErrInvalidOptions = errors.New("storage: invalid log options")
 )
 
+// readBufPool reuses 64 KiB buffered readers across partition log reads.
+var readBufPool = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, 64*1024) },
+}
+
 // LogOptions configures one partition's WAL.
 type LogOptions struct {
 	Dir            string
@@ -701,6 +706,13 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 		want       = offset
 		stopped    bool
 	)
+	initialCap := maxCount
+	if avail := hw - offset; avail < uint64(initialCap) {
+		initialCap = int(avail)
+	}
+	if initialCap > 0 {
+		out = make([]Record, 0, initialCap)
+	}
 	for idx := startIdx; idx < len(segs) && !stopped; idx++ {
 		s := segs[idx]
 		if s.RecordCount == 0 {
@@ -725,7 +737,8 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 				return nil, fmt.Errorf("%w: seek segment %06d: %w", ErrCorruptStorage, s.ID, err)
 			}
 		}
-		br := bufio.NewReaderSize(f, 64*1024)
+		br := readBufPool.Get().(*bufio.Reader)
+		br.Reset(f)
 		pos := startPos
 		for {
 			rec, n, err := ReadRecord(br, l.opts.MaxMessageSize)
@@ -733,6 +746,8 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 				break
 			}
 			if err != nil {
+				br.Reset(nil)
+				readBufPool.Put(br)
 				_ = f.Close()
 				return nil, fmt.Errorf("%w: segment %06d at byte %d: %w", ErrCorruptStorage, s.ID, pos, err)
 			}
@@ -742,11 +757,15 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 				continue
 			}
 			if rec.Offset > want {
+				br.Reset(nil)
+				readBufPool.Put(br)
 				_ = f.Close()
 				return nil, fmt.Errorf("%w: segment %06d at byte %d: offset %d, want %d", ErrCorruptStorage, s.ID, recPos, rec.Offset, want)
 			}
 			recSize, err := RecordSize(rec)
 			if err != nil {
+				br.Reset(nil)
+				readBufPool.Put(br)
 				_ = f.Close()
 				return nil, fmt.Errorf("%w: segment %06d at byte %d: %w", ErrCorruptStorage, s.ID, recPos, err)
 			}
@@ -762,6 +781,8 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 				break
 			}
 		}
+		br.Reset(nil)
+		readBufPool.Put(br)
 		_ = f.Close()
 	}
 	if !stopped && len(out) < maxCount && want < hw {
