@@ -3,16 +3,22 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/broker"
 	"github.com/LeinXbit/GoMQ/internal/config"
+	"github.com/LeinXbit/GoMQ/internal/httpapi"
 	"github.com/LeinXbit/GoMQ/internal/network"
 	"github.com/LeinXbit/GoMQ/internal/observability"
 )
@@ -74,11 +80,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	metrics := observability.NewMetrics()
 	b, err := broker.New(*cfg, logger)
 	if err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: %v\n", err)
 		return 2
 	}
+	b.SetMetrics(metrics)
 	if err := b.Start(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
 		return 1
@@ -89,10 +97,37 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_ = b.Shutdown(context.Background())
 		return 1
 	}
+	srv.SetMetrics(metrics)
 	if err := srv.Start(context.Background()); err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
 		_ = b.Shutdown(context.Background())
 		return 1
+	}
+
+	apiSrv, err := httpapi.New(b, srv, metrics, logger)
+	if err != nil {
+		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
+		_ = srv.Shutdown(context.Background())
+		_ = b.Shutdown(context.Background())
+		return 1
+	}
+	if err := apiSrv.Start(context.Background()); err != nil {
+		fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
+		_ = srv.Shutdown(context.Background())
+		_ = b.Shutdown(context.Background())
+		return 1
+	}
+
+	var promSrv *http.Server
+	if cfg.Metrics.Enabled {
+		promSrv, err = startPrometheusServer(*cfg, metrics, logger)
+		if err != nil {
+			fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
+			_ = apiSrv.Shutdown(context.Background())
+			_ = srv.Shutdown(context.Background())
+			_ = b.Shutdown(context.Background())
+			return 1
+		}
 	}
 
 	<-ctx.Done()
@@ -100,14 +135,50 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
+
+	failed := false
+	if err := apiSrv.Shutdown(stopCtx); err != nil {
+		fmt.Fprintf(stderr, "gomq-broker: http api shutdown failed: %v\n", err)
+		failed = true
+	}
+	if promSrv != nil {
+		if err := promSrv.Shutdown(stopCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(stderr, "gomq-broker: metrics server shutdown failed: %v\n", err)
+			failed = true
+		} else {
+			logger.Info("metrics server stopped")
+		}
+	}
 	if err := srv.Shutdown(stopCtx); err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: server shutdown failed: %v\n", err)
-		return 1
+		failed = true
 	}
 	if err := b.Shutdown(stopCtx); err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: shutdown failed: %v\n", err)
+		failed = true
+	}
+	if failed {
 		return 1
 	}
 	logger.Info("gomq-broker exited")
 	return 0
+}
+
+func startPrometheusServer(cfg config.Config, metrics *observability.Metrics, logger *slog.Logger) (*http.Server, error) {
+	addr := net.JoinHostPort(cfg.Broker.Host, strconv.Itoa(cfg.Metrics.Port))
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen %s: %w", addr, err)
+	}
+	srv := &http.Server{
+		Handler:           metrics.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("metrics server serve failed", "error", err)
+		}
+	}()
+	logger.Info("metrics server listening", "addr", ln.Addr().String())
+	return srv, nil
 }
