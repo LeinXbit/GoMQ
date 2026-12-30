@@ -143,7 +143,7 @@
 | S5 ACK/位点/消费组 | 3 | — | G5 | 已完成（通过） |
 | S6 Retry/DLQ | 2 | — | G6 | 已完成（通过） |
 | S7 并发与可靠性 | 2.5 | — | G7 | 已完成（通过） |
-| S8 可观测性与交付 | 3 | — | G8 | 未开始 |
+| S8 可观测性与交付 | 3 | 3 | G8 | 已完成（通过） |
 | 缓冲 | 2 | — | — | — |
 
 ## 7.1 验收记录
@@ -230,6 +230,23 @@
   - pprof 定位与优化：`BenchmarkPartitionLogReadSequential`（2s）优化前 `~1.81–2.09 ms/op`、`260,628 B/op`、`424 allocs/op`；Heap Profile 显示约 53.6% 累计分配来自整索引读取解析、23.7% 来自每次读新建 64 KiB `bufio.Reader`。优化后 Heap 降至 `34,180–34,572 B/op`（约 -86.6%）、`415–417 allocs/op`，耗时 `1.88–2.01 ms/op` 基本持平；CPU Profile 显示剩余热点为小批量 FETCH 打开/关闭 Segment 与索引文件的系统调用（`runtime.cgocall` 约 91%，`os.OpenFile` 约 55.9%），记录为 S8 后续优化项；Block/Mutex Profile 确认消费/发布并发下等待主要来自 WAL 组提交响应 Channel，无异常锁竞争或死锁。
 - 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
 - 阶段边界：S7 不新增外部依赖；Prometheus 指标、HTTP 管理接口、Docker/CI、标准 Benchmark 套件与 v1.0 发布留待 S8；读路径只读文件句柄缓存等系统调用级优化不在 S7 扩大范围。
+
+### S8 / G8（2026-12-30，通过）
+
+- 实现范围：`internal/observability/metrics.go` 独立 Prometheus Registry 与核心指标/延迟直方图/JSON 快照/nil-safe；Broker 在 Publish/Fetch/Ack/Nack 与生命周期中记录发布/消费/失败/重试/DLQ 计数、延迟、storage bytes 和 consumer lag；`internal/broker/stats.go` 提供实时 `RuntimeStats` 与合并持久化位点/内存会话的 `ConsumerGroups()`；`internal/network` 更新活跃连接/会话 gauge；`internal/storage.PartitionLog.TotalSize()` 汇总分区日志大小。`internal/httpapi` 用标准库 `net/http` 实现 health/brokers/topics/consumers/metrics 管理端点（严格 JSON、统一错误体、201/400/404/409/503 语义）及优雅启停；`cmd/broker` 装配 HTTP API 与独立 Prometheus `/metrics` Server，并按 HTTP → Prometheus → TCP → Broker 顺序关闭，启动失败逐级回滚。`pkg/client` 新增批量 `PublishBatch`。`cmd/benchmark` 实现 D15 全矩阵基准、跨平台进程 CPU/IO/RSS 采集、JSON/Markdown 报告与 PowerShell/Bash 一键脚本；多阶段非 root `Dockerfile`、`docker-compose.yml`（loopback 绑定、healthcheck、宿主端口环境变量覆盖）、`.dockerignore`、`.github/workflows/ci.yml`；`README.md`、`CHANGELOG.md`、`api/openapi.yaml`、`docs/benchmark.md` 与原始结果 JSON；版本升级为 `v1.0.0`。
+- G8 验收证据：
+  - **自动化验证**：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过；新增 `metrics_test.go`、`httpapi/server_test.go` 与 `cmd/broker` 真实进程 HTTP+TCP+Prometheus 集成测试（含 `metrics.enabled=false` 不监听 Prometheus 端口）。
+  - **HTTP 管理 API 与 Prometheus**：`GET /api/v1/health` 正常返回 200、未运行返回 503 统一错误；`POST /api/v1/topics` 成功 201、重复 409、未知字段/非法参数 400；列表/详情/404、`/api/v1/consumers` 与 `/api/v1/metrics` 返回真实聚合值；独立 `/metrics` 输出 `gomq_messages_published_total`、`gomq_storage_bytes`、`gomq_active_connections` 等 Prometheus 文本及 Go 运行时指标。
+  - **Docker Compose 实测**：Docker Desktop 29.7.2 / Compose v5.3.1；镜像 `gomq:v1.0.0` 多阶段构建成功；容器以非 root `uid=10001(gomq)` 运行并达到 `healthy`。本机 8080 已被 Java 进程占用，使用 `GOMQ_TCP_PORT=19092`、`GOMQ_HTTP_PORT=18080`、`GOMQ_METRICS_PORT=19090` 覆盖宿主端口后：HTTP 创建 `order.created`（3 分区），容器内 `gomqctl` 发布并 FETCH 到 `compose-hello`，`/api/v1/metrics` 返回 `messages_published_total=1`、`storage_bytes=65`、`consumer_lag=1`，`/metrics` 返回对应序列；`docker compose restart gomq` 后健康检查恢复且未提交消息可再次 FETCH（卷持久化与恢复有效）；`docker compose down` 正常停止。README 已记录宿主端口覆盖方式。
+  - **Benchmark**：`cmd/benchmark -duration 500ms -warmup 100ms -rounds 3` 完整运行 108 个矩阵单元（3 消息大小 × 4 并发 × 3 策略 × 3 批量），生成 `docs/benchmark.md` 与 `docs/benchmark-results.json`。参考环境为 Windows 11 / i5-13500H（12C16T）/ 16GB / KIOXIA NVMe；摘要：memory 基线 0.88～2.55 M msg/s；sync 受本机 fsync 延迟限制约 0.5～1.6 K msg/s；batch 组提交在并发 50～100、批量 50～100 时 100B～1KB 达约 8～23.5 K msg/s、10KB 达约 4.5～9.6 K msg/s（进程写吞吐最高约 94 MB/s）。`scripts/benchmark.ps1` 端到端冒烟（临时输出，20ms/1 轮）退出码 0 且产出完整 JSON/Markdown，随后已清理临时文件。
+  - **CI 与发布**：`.github/workflows/ci.yml` 在 push main/tags v* 与 PR 上执行 gofmt 检查、`go vet`、`go build`、`go test -count=1 ./...`、`go test -race -count=1 ./...`，以及 `docker build`；推送后由远程 GitHub Actions 验证。
+- **总纲 24 项验收清单（v1.0.0 全部满足）**：
+  - 核心功能：`[x]` Producer（TCP PUBLISH 单条/批量、持久化响应）；`[x]` Consumer（FETCH 长轮询、在途窗口、可见性重投）；`[x]` Topic/Partition（创建、元数据持久化、Key 哈希/轮询路由）；`[x]` Consumer Group（静态分配、组间隔离、同 ClientID Fencing）；`[x]` ACK 与 Offset Commit（乱序 ACK、连续水位、`offsets.log` 恢复）；`[x]` Retry 与 DLQ（NACK、指数退避、`__dlq.<topic>` 与元数据 Header）。
+  - 底层能力：`[x]` TCP 自定义协议（长度前缀二进制帧、CRC32C、半包/粘包/畸形帧防护）；`[x]` Goroutine 并发（100 并发 Producer、并发 Topic/发布/消费、`-race` 通过）；`[x]` WAL（Log Record v1、CRC、粘性写失败语义）；`[x]` Segment 与 Index（滚动、稀疏索引、缺失/损坏原子重建）；`[x]` 崩溃恢复（`kill -9` 20 轮零丢失、合法尾部截断、中间损坏 fail fast 定位）；`[x]` 批量读写（批量 PUBLISH/ACK、`batch` 组提交、Benchmark 批量矩阵）。
+  - 工程质量：`[x]` 单元与集成测试（协议/存储/网络/Broker/HTTP/客户端/真实进程）；`[x]` Race 检测（全包 `go test -race` 通过）；`[x]` 故障恢复测试（6 类故障注入与 20 轮强杀恢复）；`[x]` Benchmark 报告（`docs/benchmark.md` + 原始 JSON + 一键脚本）；`[x]` Prometheus 指标（核心计数/直方图/gauge + 独立 `/metrics`）；`[x]` Docker 部署（多阶段非 root 镜像、Compose healthcheck、真实收发与重启恢复实测）。
+  - 项目交付：`[x]` README（英文技术文档，含架构/快速开始/配置/协议/语义/限制）；`[x]` 架构设计（`docs/architecture.md` 含 S8 落地）；`[x]` 协议文档（`docs/protocol.md` 含 TCP 帧与 HTTP API）；`[x]` 存储设计（`docs/storage.md`）；`[x]` GitHub Actions（CI 工作流）；`[x]` v1.0 Release（版本号 `v1.0.0`、标签与 GitHub Release）。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过；`docker compose up` + `gomqctl`/HTTP/Prometheus 实测通过；Benchmark 完整运行与脚本冒烟通过。
+- 阶段边界：v1.0 冻结范围外能力（集群/复制、Exactly-once/事务、动态 Rebalance、认证/TLS、Web 控制台、自动保留清理）不实现，README 与 CHANGELOG 已明确列为后续版本范围。
 
 ## 8. 仓库与提交约定
 

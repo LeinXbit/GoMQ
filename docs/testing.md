@@ -87,3 +87,11 @@ Profile 定位：
 - 无 Goroutine 泄漏：100 并发 Producer + 多 Consumer 负载关闭后活动连接/会话归零并回到基线，通过。
 - 6 类故障注入全部通过并记录于本文第 3 节：通过。
 - 至少 1 次 pprof 定位与优化记录：完成 Heap/CPU/Block/Mutex 分析及索引查找、缓冲复用、输出预分配优化，结果见第 4 节，通过。
+
+## 6. S8 可观测性与部署验证
+
+- `internal/observability/metrics_test.go`：计数器/延迟/活跃 gauge 记录、`Snapshot()` 聚合、Prometheus exposition 文本与 nil-safe 行为。
+- `internal/httpapi/server_test.go`：健康检查（Running 200 / 非 Running 503 统一错误）、Broker 信息、创建 Topic（201、重复 409、未知字段 400、保留 `__` 前缀名 400）、列表/详情/404、`/api/v1/consumers` 与 `/api/v1/metrics` JSON、Prometheus 文本关键字（含 storage_bytes/consumer_lag/active_connections/go_goroutines）；独立 Server 启动/关闭幂等。
+- `cmd/broker/main_test.go`：真实启动 `run`，通过 HTTP 创建 Topic，TCP SDK 完成 PUBLISH/FETCH/ACK 后校验 `/api/v1/metrics` 与独立 Prometheus `/metrics`；取消 Context 后退出码 0；`metrics.enabled=false` 时不占用 Prometheus 端口。
+- Docker Compose 实测（本机 Windows 11 + Docker Desktop 29.7.2 / Compose v5.3.1）：因宿主 8080 被占用，使用 `GOMQ_TCP_PORT=19092`、`GOMQ_HTTP_PORT=18080`、`GOMQ_METRICS_PORT=19090` 启动；容器以 `uid=10001(gomq)` 运行，healthcheck 达到 `healthy`；HTTP 创建 `order.created`（3 分区）、`gomqctl` 发布并 FETCH 到消息、`/api/v1/metrics` 与 `/metrics` 均返回预期指标；`docker compose restart gomq` 后健康检查恢复且未提交消息可再次 FETCH（持久化卷与恢复有效）；`docker compose down` 正常停止。
+- Benchmark：完整 108 单元结果与复现命令见 [benchmark.md](benchmark.md)（`go test -count=1 ./...` 与 `-race` 在 S8 代码合入后全部通过）。

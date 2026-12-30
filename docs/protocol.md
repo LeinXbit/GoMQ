@@ -346,6 +346,8 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 
 Prometheus 指标独立暴露在 `metrics.port`（默认 `9090`）的 `GET /metrics`，文本格式，仅当 `metrics.enabled = true` 时启动。
 
+> **S8 实现说明**：以上端点已全部落地在 `internal/httpapi`，由 `cmd/broker` 在 Broker 进入 Running 后启动，随 Broker 关闭而优雅关闭；`/api/v1/metrics` 返回聚合 JSON 快照，独立 `/metrics` 端口返回 Prometheus 文本格式（含运行时指标与 `gomq_active_connections`、`gomq_active_sessions`、`gomq_storage_bytes`、`gomq_consumer_lag` 等）。
+
 ## 4. 兼容性与演进规则
 
 1. `Version` 仅在发生不兼容修改时递增；Broker 对非 `1` 版本返回 `UNSUPPORTED_VERSION`。

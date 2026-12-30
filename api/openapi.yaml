@@ -1,0 +1,241 @@
+openapi: 3.0.3
+info:
+  title: GoMQ Management API
+  version: v1.0.0
+  description: |
+    Control-plane HTTP API for a single-node GoMQ broker. The TCP data plane
+    (binary protocol) is documented in docs/protocol.md.
+servers:
+  - url: http://127.0.0.1:8080
+paths:
+  /api/v1/health:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: Broker is running
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, broker_id]
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  broker_id:
+                    type: integer
+                    format: int64
+                    example: 1
+        "503":
+          description: Broker is not running
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/brokers:
+    get:
+      summary: Broker information
+      responses:
+        "200":
+          description: Broker metadata and runtime state
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [broker_id, version, state, topics]
+                properties:
+                  broker_id:
+                    type: integer
+                    format: int64
+                  version:
+                    type: string
+                    example: v1.0.0
+                  state:
+                    type: string
+                    enum: [new, starting, running, stopping, stopped]
+                  topics:
+                    type: integer
+  /api/v1/topics:
+    get:
+      summary: List topics
+      responses:
+        "200":
+          description: Topic list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [topics]
+                properties:
+                  topics:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Topic"
+    post:
+      summary: Create a topic
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, partitions]
+              properties:
+                name:
+                  type: string
+                  pattern: "^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$"
+                  example: order.created
+                partitions:
+                  type: integer
+                  minimum: 1
+                  maximum: 64
+                  example: 3
+      responses:
+        "201":
+          description: Topic created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Topic"
+        "400":
+          description: Invalid request (unknown fields, invalid name, or invalid partition count)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+        "409":
+          description: Topic already exists
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/topics/{name}:
+    get:
+      summary: Get a topic
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Topic details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Topic"
+        "404":
+          description: Topic not found
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+  /api/v1/consumers:
+    get:
+      summary: List consumer groups and committed offsets
+      responses:
+        "200":
+          description: Consumer groups
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [groups]
+                properties:
+                  groups:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, topic, offsets]
+                      properties:
+                        name:
+                          type: string
+                          example: order-service
+                        topic:
+                          type: string
+                          example: order.created
+                        offsets:
+                          type: object
+                          additionalProperties:
+                            type: integer
+                            format: int64
+                          example:
+                            "0": 12
+  /api/v1/metrics:
+    get:
+      summary: JSON metrics snapshot
+      responses:
+        "200":
+          description: Aggregate counters and runtime gauges
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  messages_published_total:
+                    type: integer
+                    format: int64
+                  messages_consumed_total:
+                    type: integer
+                    format: int64
+                  publish_failures_total:
+                    type: integer
+                    format: int64
+                  consume_failures_total:
+                    type: integer
+                    format: int64
+                  retries_total:
+                    type: integer
+                    format: int64
+                  dlq_messages_total:
+                    type: integer
+                    format: int64
+                  active_connections:
+                    type: integer
+                    format: int64
+                  active_sessions:
+                    type: integer
+                    format: int64
+                  topics:
+                    type: integer
+                  partitions:
+                    type: integer
+                  storage_bytes:
+                    type: integer
+                    format: int64
+                  consumer_lag:
+                    type: integer
+                    format: int64
+components:
+  schemas:
+    Topic:
+      type: object
+      required: [name, partitions, created_at]
+      properties:
+        name:
+          type: string
+          example: order.created
+        partitions:
+          type: integer
+          example: 3
+        created_at:
+          type: string
+          format: date-time
+          example: "2026-12-30T08:00:00Z"
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              example: TOPIC_ALREADY_EXISTS
+            message:
+              type: string
+              example: topic "order.created" already exists

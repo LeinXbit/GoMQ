@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to GoMQ are documented here. The format follows Keep a Changelog and semantic versioning for releases.
+
+## [v1.0.0] - 2026-12-30
+
+### Added
+
+- Single-node GoMQ broker executable (`cmd/broker`) and operational CLI (`cmd/gomqctl`).
+- Custom TCP binary protocol with CRC32C framing, strict decoding, status codes, and request/response correlation.
+- Topics and partitions with key-hash and round-robin routing.
+- Per-partition WAL storage with binary records, CRC checks, rolling segments, sparse offset indexes, and index rebuild on open.
+- `sync` and group-commit `batch` durability policies with configurable flush interval.
+- Startup crash recovery: legal incomplete last-tail repair, fail-fast detection of middle corruption with file/offset diagnostics, and recovery logging.
+- Consumer groups with static partition ownership, reconnect fencing, in-flight visibility windows, out-of-order ACK tracking, and durable contiguous committed offsets.
+- Retry and dead-letter handling: NACK, exponential backoff, ordered per-partition redelivery, and `__dlq.<topic>` topics with original-message metadata headers.
+- Go client SDK (`pkg/client`) for publish, batch publish, fetch, ack, nack, heartbeat, and ping.
+- HTTP management API: health, broker info, topics, consumers, and JSON metrics snapshot.
+- Prometheus metrics endpoint on a dedicated port with publish/consume/failure/retry/DLQ counters, latency histograms, connection/session gauges, storage bytes, and consumer lag.
+- Structured `slog` logging with text and JSON formats.
+- Multi-stage Dockerfile, Docker Compose deployment, and `.dockerignore`.
+- GitHub Actions CI: gofmt check, `go vet`, build, unit/integration tests, `-race`, and Docker image build.
+- Standardized benchmark suite (`cmd/benchmark`) and reproducible PowerShell/Bash scripts covering the D15 matrix.
+- English technical README, architecture/protocol/storage/lifecycle/design/testing/benchmark documentation, OpenAPI description, and benchmark results.
+
+### Reliability
+
+- Graceful shutdown drains in-flight publish/ack/nack requests and interrupts long-poll fetches promptly.
+- Real-process forced-termination recovery tests verify acknowledged messages survive restarts with contiguous offsets.
+- Race detector, goroutine-leak checks, fault-injection tests, and concurrency tests are part of the regular verification gate.
+
+### Known Limitations
+
+- Single node only; no replication, clustering, or failover.
+- No exactly-once delivery, transactions, dynamic rebalancing, authentication/TLS, or automatic segment retention.
+- No web console; operational visibility is through HTTP JSON endpoints, Prometheus metrics, and logs.

@@ -260,3 +260,14 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - `internal/storage`：基于 Heap/CPU pprof 优化读路径——`lookupIndexPosition` 由整文件读取+切片解析改为 16 字节栈缓冲 `ReadAt` 二分查找（`O(log n)`，保留索引 Header 校验、撕裂尾忽略与 `maxSize` 边界），`Read` 通过 `sync.Pool` 复用 64 KiB `bufio.Reader`，输出切片按可读范围预分配；新增 `BenchmarkPartitionLogReadSequential` 作为可复现性能基线。
 - 文档：新增 [testing.md](testing.md)，记录并发/关闭/泄漏验收、六类故障注入矩阵、Race 结果及 pprof 优化前后数据；开发计划与设计决策同步 S7 验收范围。
 - 阶段边界：S7 不新增外部依赖，不实现 Prometheus 指标、HTTP 管理 API、Docker 与 CI（属 S8）；读路径剩余文件句柄打开开销记录在 `testing.md`，留待 S8 Benchmark 阶段评估。
+
+## 16. S8 已落地范围
+
+- `internal/observability/metrics.go`：独立 `prometheus.Registry`，注册 Go/Process Collector 与 GoMQ 核心指标——`gomq_messages_published_total{topic,partition}`、`gomq_messages_consumed_total{group,topic,partition}`、`gomq_publish_failures_total`、`gomq_consume_failures_total`、`gomq_retries_total`、`gomq_dlq_messages_total`、发布/FETCH/ACK 延迟直方图、`gomq_active_connections`、`gomq_active_sessions`、`gomq_storage_bytes{topic,partition}`、`gomq_consumer_lag{group,topic,partition}`；所有方法 nil-safe；`Snapshot()` 提供 JSON 聚合快照；`Handler()` 返回 `promhttp` 处理器。
+- 指标埋点：`Broker.SetMetrics`、`PublishMessage`/`Fetch`/`Ack`/`Nack` 记录成功/失败/重试/DLQ/延迟与 lag；`CreateTopic`/`Start` 与发布后刷新 storage bytes；`network.Server` 更新活跃连接/会话 gauge。
+- `internal/broker/stats.go`：`RuntimeStats`/`Stats()` 实时聚合 topics/partitions/storage_bytes/consumer_lag/MSG 计数；`ConsumerGroups()` 合并 `offsets.log` 与内存会话状态，按 group/topic 排序输出 `model.ConsumerGroup`。
+- `internal/httpapi/server.go`：标准库 `net/http` 管理接口——`GET /api/v1/health`、`GET /api/v1/brokers`、`POST/GET /api/v1/topics`、`GET /api/v1/topics/{name}`、`GET /api/v1/consumers`、`GET /api/v1/metrics`；严格 JSON 解析（未知字段/多于一个 JSON 值拒绝）、统一错误格式 `{"error":{"code","message"}}`、`POST` 201/400/409 语义；`Start`/`Shutdown` 幂等优雅启停。
+- `cmd/broker/main.go`：装配 Metrics → Broker → TCP Server → HTTP API →（`metrics.enabled` 时）独立 Prometheus `/metrics` Server；启动失败逐级回滚；信号关闭顺序为 HTTP API → Prometheus → TCP → Broker。
+- `pkg/client`：新增 `PublishBatch`（单 PUBLISH 帧多条消息，逐条结果返回）。
+- `cmd/benchmark`：D15 标准矩阵（消息大小 × 并发 × 策略 × 批量）基准程序，支持 `-duration/-warmup/-rounds/-sizes/-concurrency/-policies/-batches/-out/-markdown`，输出 JSON 与 Markdown；实现固定桶延迟直方图与跨平台进程 CPU/IO/RSS 采集（Windows 进程计数器，Linux/Unix `/proc`）。
+- 部署与交付：多阶段 `Dockerfile`（非 root `gomq` 用户、`/data` 卷）、`docker-compose.yml`（loopback 绑定、healthcheck、host 端口可由 `GOMQ_TCP_PORT`/`GOMQ_HTTP_PORT`/`GOMQ_METRICS_PORT` 覆盖）、`.dockerignore`、`.github/workflows/ci.yml`（gofmt/vet/build/test/race + Docker 构建）、`scripts/benchmark.{sh,ps1}`、`Makefile` 新增 benchmark/docker 目标、`README.md`、`CHANGELOG.md`、`api/openapi.yaml`、`docs/benchmark.md` 与原始 `docs/benchmark-results.json`；版本常量升级为 `v1.0.0`。

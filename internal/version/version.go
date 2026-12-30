@@ -2,4 +2,4 @@
 package version
 
 // Version is reported in CONNECT responses and HTTP endpoints.
-const Version = "v1.0.0-dev"
+const Version = "v1.0.0"

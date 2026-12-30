@@ -75,6 +75,7 @@
 
 - **决策**：高频消息走 TCP 自定义二进制帧（长度前缀 + CRC32C）；管理/监控走 `net/http` REST；Prometheus 指标独立 `/metrics`；v1.0 无认证，默认仅绑定回环地址。
 - **影响**：不引入 Web/RPC 框架；公网暴露前需在后续版本补认证鉴权。
+- **S8 实现说明**：`internal/httpapi` 用标准库 `net/http` 方法+路径分发实现 health/brokers/topics/consumers/metrics 六组端点（严格 JSON、统一错误体、无第三方路由框架）；Prometheus 指标注册在独立 `prometheus.Registry`，由独立端口 Server 暴露，与 HTTP 管理 API 分层；`Broker` 与 `network.Server` 通过 nil-safe `SetMetrics` 注入指标，未启用指标时不产生额外监听。Docker Compose 默认将宿主端口绑定到 `127.0.0.1`，并允许用 `GOMQ_TCP_PORT`/`GOMQ_HTTP_PORT`/`GOMQ_METRICS_PORT` 覆盖宿主映射以规避端口占用。完整端到端验证见 `development-plan.md` 的 S8/G8 记录。
 
 ## D14 故障注入前置到各阶段，S7 只做综合验收
 
@@ -98,11 +99,13 @@
 | 指标 | 生产端吞吐（msg/s、MB/s）、生产端响应延迟 P50/P95/P99、消费端端到端延迟 P50/P95/P99（从消息 Timestamp 到消费确认）、CPU、内存、磁盘吞吐/IOPS、Goroutine 数 |
 
 - **影响**：压测脚本（`cmd/benchmark` 或 `tests/benchmark`）需支持参数化与结果输出；报告必须注明机器配置、磁盘类型、消息大小与刷盘策略。
+- **S8 实现说明**：`cmd/benchmark` 完整执行 108 个矩阵单元（3 种消息大小 × 4 种并发 × 3 种策略 × 3 种批量），每单元预热 100ms 后测量 500ms、重复 3 轮取中位数；`memory` 为进程内队列对照基线，`sync`/`batch` 走真实 TCP Broker + WAL。为在本机 Windows 环境获得可测的批次合并效果，Benchmark 配置显式设置 `storage.flush_interval=2ms`、`producer.batch_size=<当前 batch>`、`broker.max_message_size=4MiB`、`metrics.enabled=false` 并写明在报告中。结果、环境与观察见 [benchmark.md](benchmark.md)，原始每轮数据见 `benchmark-results.json`；同时提供 `scripts/benchmark.sh` 与 `scripts/benchmark.ps1` 一键脚本。
 
 ## D16 依赖最小化
 
 - **决策**：外部依赖只允许 `gopkg.in/yaml.v3` 与 `github.com/prometheus/client_golang`；其他全部使用 Go 标准库；不引入 gin、cobra、viper、zap、gRPC、Redis、MySQL、Kafka 等。
 - **影响**：代码量增加（配置覆盖、CLI、日志都自己接标准库），但依赖面、构建体积与供应链风险最小，技术展示更纯粹。
+- **S8 结果**：`go.mod` 直接外部依赖仅 `gopkg.in/yaml.v3 v3.0.1` 与 `github.com/prometheus/client_golang v1.23.2`，无其他直接依赖；Benchmark、HTTP API、Docker、CI 脚本均使用标准库。
 
 ## D17 配置优先级与严格校验
 
