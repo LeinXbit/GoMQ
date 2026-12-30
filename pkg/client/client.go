@@ -374,3 +374,50 @@ func (c *Client) Ack(ctx context.Context, group, topic string, partition int32, 
 	}
 	return resp.CommittedOffset, nil
 }
+
+// NackResult is the broker's response to a consumer failure report.
+type NackResult struct {
+	Attempt         uint16
+	MaxRetries      uint16
+	RetryAfterMs    uint32
+	WillRetry       bool
+	DeadLettered    bool
+	CommittedOffset uint64
+}
+
+// Nack reports that processing the in-flight offset failed. errorMessage may be
+// empty and must not exceed 512 bytes. If WillRetry is true the broker will
+// redeliver the offset after RetryAfterMs with an incremented Attempt; if
+// DeadLettered is true the message was persisted to the DLQ topic and the
+// original offset was acknowledged.
+func (c *Client) Nack(ctx context.Context, group, topic string, partition int32, offset uint64, errorMessage string) (NackResult, error) {
+	if len(errorMessage) > protocol.MaxNackErrorLen {
+		return NackResult{}, fmt.Errorf("client: error message too long: %d bytes (max %d)", len(errorMessage), protocol.MaxNackErrorLen)
+	}
+	body, err := protocol.EncodeNackRequest(protocol.NackRequest{
+		Group:        group,
+		Topic:        topic,
+		Partition:    partition,
+		Offset:       offset,
+		ErrorMessage: errorMessage,
+	})
+	if err != nil {
+		return NackResult{}, err
+	}
+	payload, err := c.do(ctx, protocol.CmdNack, body)
+	if err != nil {
+		return NackResult{}, err
+	}
+	resp, err := protocol.DecodeNackResponse(payload)
+	if err != nil {
+		return NackResult{}, fmt.Errorf("decode NACK response: %w", err)
+	}
+	return NackResult{
+		Attempt:         resp.Attempt,
+		MaxRetries:      resp.MaxRetries,
+		RetryAfterMs:    resp.RetryAfterMs,
+		WillRetry:       resp.WillRetry == 1,
+		DeadLettered:    resp.DeadLettered == 1,
+		CommittedOffset: resp.CommittedOffset,
+	}, nil
+}

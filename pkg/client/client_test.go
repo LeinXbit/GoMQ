@@ -251,6 +251,45 @@ func TestClientValidatesArgumentsBeforeNetwork(t *testing.T) {
 	if _, err := c.Publish(context.Background(), "t", 0, Message{Headers: make([]Header, protocol.MaxRecordHeaders+1)}); err == nil {
 		t.Fatal("Publish with too many headers should fail encoding")
 	}
+	if _, err := c.Nack(context.Background(), "g", "t", 0, 0, strings.Repeat("e", protocol.MaxNackErrorLen+1)); err == nil {
+		t.Fatal("Nack with oversized error message should fail before network")
+	}
+}
+
+func TestClientNackRoundTrip(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		if f.Command != protocol.CmdNack {
+			return
+		}
+		req, err := protocol.DecodeNackRequest(f.Body)
+		if err != nil {
+			return
+		}
+		if req.Group != "g" || req.Topic != "orders" || req.Partition != 2 || req.Offset != 7 || req.ErrorMessage != "boom" {
+			return
+		}
+		payload, _ := protocol.EncodeNackResponse(protocol.NackResponse{
+			Attempt:         2,
+			MaxRetries:      3,
+			RetryAfterMs:    250,
+			WillRetry:       1,
+			DeadLettered:    0,
+			CommittedOffset: 7,
+		})
+		_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload}))
+	})
+	c := dialFake(t, addr)
+	res, err := c.Nack(context.Background(), "g", "orders", 2, 7, "boom")
+	if err != nil {
+		t.Fatalf("Nack: %v", err)
+	}
+	if res.Attempt != 2 || res.MaxRetries != 3 || res.RetryAfterMs != 250 || !res.WillRetry || res.DeadLettered || res.CommittedOffset != 7 {
+		t.Fatalf("Nack result = %+v", res)
+	}
 }
 
 func TestClientDialDefaultClientIDAndError(t *testing.T) {

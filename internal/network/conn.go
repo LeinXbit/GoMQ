@@ -193,7 +193,7 @@ func (c *conn) handleFrame(sess *session, f *protocol.Frame) (*protocol.Frame, b
 		return c.handleAck(f, sess)
 
 	case protocol.CmdNack:
-		return protocol.NewResponse(f, errEnvelope(protocol.StatusNotImplemented, "NACK will be implemented in S6")), false
+		return c.handleNack(f, sess)
 
 	case protocol.CmdError:
 		return protocol.NewResponse(f, errEnvelope(protocol.StatusInvalidRequest, "ERROR is a server-to-client command")), false
@@ -399,7 +399,7 @@ func (c *conn) handleFetch(f *protocol.Frame, sess *session) (*protocol.Frame, b
 		resp.Messages = append(resp.Messages, protocol.FetchRecord{
 			Offset:    m.Offset,
 			Timestamp: m.Timestamp.UnixMilli(),
-			Attempt:   0,
+			Attempt:   m.Attempt,
 			MessageID: []byte(m.ID),
 			Key:       m.Key,
 			Value:     m.Value,
@@ -431,6 +431,51 @@ func (c *conn) handleAck(f *protocol.Frame, sess *session) (*protocol.Frame, boo
 		return protocol.NewResponse(f, errEnvelope(status, msg)), false
 	}
 	payload, err := protocol.EncodeAckResponse(protocol.AckResponse{CommittedOffset: committed})
+	if err != nil {
+		return protocol.NewResponse(f, errEnvelope(protocol.StatusInternalError, "encode response failed")), false
+	}
+	return protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload}), false
+}
+
+func (c *conn) handleNack(f *protocol.Frame, sess *session) (*protocol.Frame, bool) {
+	req, err := protocol.DecodeNackRequest(f.Body)
+	if err != nil {
+		return protocol.NewResponse(f, errEnvelope(protocol.StatusInvalidRequest, "invalid NACK body: "+err.Error())), false
+	}
+	if len(req.ErrorMessage) > protocol.MaxNackErrorLen {
+		return protocol.NewResponse(f, errEnvelope(protocol.StatusInvalidRequest,
+			fmt.Sprintf("error_message length %d exceeds %d bytes", len(req.ErrorMessage), protocol.MaxNackErrorLen))), false
+	}
+	outcome, err := c.srv.broker.Nack(c.brokerContext(sess), req.Group, req.Topic, req.Partition, req.Offset, req.ErrorMessage)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, true
+		}
+		status := statusForError(err)
+		msg := err.Error()
+		if status == protocol.StatusInternalError {
+			msg = "internal error"
+		} else if status == protocol.StatusStorageError {
+			msg = "storage unavailable"
+			c.srv.log.Error("nack failed", "topic", req.Topic, "partition", req.Partition, "offset", req.Offset, "error", err)
+		}
+		return protocol.NewResponse(f, errEnvelope(status, msg)), false
+	}
+	var willRetry, deadLettered uint8
+	if outcome.WillRetry {
+		willRetry = 1
+	}
+	if outcome.DeadLettered {
+		deadLettered = 1
+	}
+	payload, err := protocol.EncodeNackResponse(protocol.NackResponse{
+		Attempt:         outcome.Attempt,
+		MaxRetries:      outcome.MaxRetries,
+		RetryAfterMs:    outcome.RetryAfterMs,
+		WillRetry:       willRetry,
+		DeadLettered:    deadLettered,
+		CommittedOffset: outcome.CommittedOffset,
+	})
 	if err != nil {
 		return protocol.NewResponse(f, errEnvelope(protocol.StatusInternalError, "encode response failed")), false
 	}
@@ -471,6 +516,8 @@ func statusForError(err error) protocol.Status {
 		return protocol.StatusInvalidPartition
 	case errors.Is(err, broker.ErrInvalidAckOffset):
 		return protocol.StatusInvalidAckOffset
+	case errors.Is(err, broker.ErrInvalidNackMessage):
+		return protocol.StatusInvalidRequest
 	case errors.Is(err, broker.ErrPartitionOwnedByOther):
 		return protocol.StatusPartitionOwnedByOther
 	case errors.Is(err, broker.ErrNotPartitionOwner):

@@ -1,6 +1,7 @@
 package network
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -189,5 +190,128 @@ func TestConsumerNetworkVisibilityRedelivery(t *testing.T) {
 	}
 	if committed, err := consumer.Ack(ctx, "g", "orders", 0, []uint64{0}); err != nil || committed != 1 {
 		t.Fatalf("Ack = %d, %v; want 1", committed, err)
+	}
+}
+
+func clientHeadersMap(headers []client.Header) map[string]string {
+	out := make(map[string]string, len(headers))
+	for _, h := range headers {
+		out[h.Key] = string(h.Value)
+	}
+	return out
+}
+
+func TestConsumerNetworkNackRetryAndDLQ(t *testing.T) {
+	_, _, addr := newTestServer(t, 1, func(cfg *config.Config) {
+		cfg.Retry.MaxRetries = 1
+		cfg.Retry.InitialBackoff = config.Duration(120 * time.Millisecond)
+		cfg.Retry.MaxBackoff = config.Duration(120 * time.Millisecond)
+		cfg.Consumer.VisibilityTimeout = config.Duration(5 * time.Second)
+		cfg.Consumer.SessionTimeout = config.Duration(5 * time.Second)
+	})
+	ctx := sdkContext(t, 5*time.Second)
+	producer := dialSDK(t, addr, "net-nack-producer", client.RoleProducer)
+	consumer := dialSDK(t, addr, "net-nack-consumer", client.RoleConsumer)
+	other := dialSDK(t, addr, "net-nack-other", client.RoleConsumer)
+	audit := dialSDK(t, addr, "net-nack-audit", client.RoleConsumer)
+
+	origTS := time.UnixMilli(1700000000456).UTC()
+	if _, err := producer.Publish(ctx, "orders", 0, client.Message{
+		MessageID: []byte("net-poison"),
+		Key:       []byte("pk"),
+		Value:     []byte("bad"),
+		Headers:   []client.Header{{Key: "trace", Value: []byte("net-trace")}},
+		Timestamp: origTS,
+	}); err != nil {
+		t.Fatalf("publish poison: %v", err)
+	}
+	if _, err := producer.Publish(ctx, "orders", 0, client.Message{MessageID: []byte("net-ok"), Value: []byte("good")}); err != nil {
+		t.Fatalf("publish normal: %v", err)
+	}
+
+	first, err := consumer.Fetch(ctx, "g", "orders", 0, 1, 0)
+	if err != nil || len(first.Messages) != 1 || first.Messages[0].Offset != 0 || first.Messages[0].Attempt != 0 {
+		t.Fatalf("first fetch = %+v err=%v", first, err)
+	}
+	// A non-owner cannot NACK the partition.
+	if _, err := other.Nack(ctx, "g", "orders", 0, 0, "steal"); err == nil {
+		t.Fatal("non-owner NACK succeeded")
+	} else if se := statusError(t, err); se.Status != protocol.StatusNotPartitionOwner {
+		t.Fatalf("non-owner NACK status = %s, want NOT_PARTITION_OWNER", se.Status)
+	}
+
+	// Attempt 1 <= max_retries=1: retry after 120ms.
+	retry, err := consumer.Nack(ctx, "g", "orders", 0, 0, "transient failure")
+	if err != nil {
+		t.Fatalf("Nack 1: %v", err)
+	}
+	if retry.Attempt != 1 || retry.MaxRetries != 1 || retry.RetryAfterMs != 120 || !retry.WillRetry || retry.DeadLettered || retry.CommittedOffset != 0 {
+		t.Fatalf("Nack 1 result = %+v", retry)
+	}
+
+	// Long-poll wakes at backoff and redelivers only the poison message; the
+	// normal offset 1 stays paused until retry resolves.
+	start := time.Now()
+	second, err := consumer.Fetch(ctx, "g", "orders", 0, 10, 2*time.Second)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("Fetch after NACK: %v", err)
+	}
+	if len(second.Messages) != 1 || second.Messages[0].Offset != 0 || second.Messages[0].Attempt != 1 || second.CommittedOffset != 0 {
+		t.Fatalf("retry fetch = %+v, want only offset 0 attempt 1 committed 0", second)
+	}
+	if elapsed < 50*time.Millisecond || elapsed > 1500*time.Millisecond {
+		t.Fatalf("retry fetch waited %v, want ~120ms backoff", elapsed)
+	}
+
+	// Attempt 2 > max_retries=1: write DLQ then commit original offset 0.
+	dlq, err := consumer.Nack(ctx, "g", "orders", 0, 0, "permanent failure")
+	if err != nil {
+		t.Fatalf("Nack 2: %v", err)
+	}
+	if dlq.Attempt != 2 || dlq.MaxRetries != 1 || dlq.RetryAfterMs != 0 || dlq.WillRetry || !dlq.DeadLettered || dlq.CommittedOffset != 1 {
+		t.Fatalf("Nack 2 result = %+v", dlq)
+	}
+	// NACK on an already acknowledged / non-in-flight offset is rejected.
+	if _, err := consumer.Nack(ctx, "g", "orders", 0, 0, "again"); err == nil {
+		t.Fatal("NACK of non-in-flight offset succeeded")
+	} else if se := statusError(t, err); se.Status != protocol.StatusInvalidAckOffset {
+		t.Fatalf("stale NACK status = %s, want INVALID_ACK_OFFSET", se.Status)
+	}
+
+	next, err := consumer.Fetch(ctx, "g", "orders", 0, 10, 0)
+	if err != nil || len(next.Messages) != 1 || next.Messages[0].Offset != 1 || next.Messages[0].Attempt != 0 || next.CommittedOffset != 1 {
+		t.Fatalf("normal message after DLQ = %+v err=%v", next, err)
+	}
+	if committed, err := consumer.Ack(ctx, "g", "orders", 0, []uint64{1}); err != nil || committed != 2 {
+		t.Fatalf("Ack normal message = %d, %v; want 2", committed, err)
+	}
+
+	// The internal DLQ topic is readable like any topic and carries metadata headers.
+	dlqRes, err := audit.Fetch(ctx, "audit", "__dlq.orders", 0, 10, 0)
+	if err != nil || len(dlqRes.Messages) != 1 {
+		t.Fatalf("DLQ fetch = %+v err=%v", dlqRes, err)
+	}
+	dlqMsg := dlqRes.Messages[0]
+	if string(dlqMsg.MessageID) != "net-poison" || string(dlqMsg.Key) != "pk" || string(dlqMsg.Value) != "bad" {
+		t.Fatalf("DLQ payload = id=%q key=%q value=%q", dlqMsg.MessageID, dlqMsg.Key, dlqMsg.Value)
+	}
+	headers := clientHeadersMap(dlqMsg.Headers)
+	want := map[string]string{
+		"trace":                        "net-trace",
+		"gomq-dlq-original-topic":      "orders",
+		"gomq-dlq-original-partition":  "0",
+		"gomq-dlq-original-offset":     "0",
+		"gomq-dlq-original-timestamp":  strconv.FormatInt(origTS.UnixMilli(), 10),
+		"gomq-dlq-original-message-id": "net-poison",
+		"gomq-dlq-group":               "g",
+		"gomq-dlq-error":               "permanent failure",
+		"gomq-dlq-attempts":            "2",
+		"gomq-dlq-failed-at":           strconv.FormatInt(dlqMsg.Timestamp.UnixMilli(), 10),
+	}
+	for k, v := range want {
+		if headers[k] != v {
+			t.Errorf("DLQ header %s = %q, want %q", k, headers[k], v)
+		}
 	}
 }

@@ -25,6 +25,7 @@ const (
 	MaxBatchCount    = 1000
 	MaxRecordHeaders = 64
 	MaxUserHeaders   = 48
+	MaxNackErrorLen  = 512
 	MaxHeaderKeyLen  = 64
 	MaxMessageIDLen  = 256
 	MaxWaitTimeoutMs = 30000

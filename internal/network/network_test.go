@@ -651,12 +651,19 @@ func TestHandshakeAndCommandState(t *testing.T) {
 		t.Fatalf("ACK without ownership status = %s, want NOT_PARTITION_OWNER", env.Status)
 	}
 
-	// NACK is not implemented until S6.
+	// NACK requires partition ownership (S6); an error message over 512 bytes is
+	// rejected before reaching the broker.
 	nackBody, _ := protocol.EncodeNackRequest(protocol.NackRequest{Group: "g", Topic: "orders", Partition: 0, Offset: 0, ErrorMessage: "fail"})
 	writeFrame(t, raw, reqFrame(protocol.CmdNack, 43, nackBody))
 	r = readFrame(t, raw)
-	if env := envelopeOf(t, r); env.Status != protocol.StatusNotImplemented {
-		t.Fatalf("NACK status = %s, want NOT_IMPLEMENTED", env.Status)
+	if env := envelopeOf(t, r); env.Status != protocol.StatusNotPartitionOwner {
+		t.Fatalf("NACK without ownership status = %s, want NOT_PARTITION_OWNER", env.Status)
+	}
+	longNackBody, _ := protocol.EncodeNackRequest(protocol.NackRequest{Group: "g", Topic: "orders", Partition: 0, Offset: 0, ErrorMessage: strings.Repeat("e", protocol.MaxNackErrorLen+1)})
+	writeFrame(t, raw, reqFrame(protocol.CmdNack, 431, longNackBody))
+	r = readFrame(t, raw)
+	if env := envelopeOf(t, r); env.Status != protocol.StatusInvalidRequest {
+		t.Fatalf("oversized NACK error status = %s, want INVALID_REQUEST", env.Status)
 	}
 
 	// Client-sent ERROR command is rejected with INVALID_REQUEST.
