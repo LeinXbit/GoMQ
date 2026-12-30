@@ -141,7 +141,7 @@
 | S3 WAL 存储引擎 | 3 | — | G3 | 已完成（通过） |
 | S4 Recovery | 2.5 | — | G4 | 已完成（通过） |
 | S5 ACK/位点/消费组 | 3 | — | G5 | 已完成（通过） |
-| S6 Retry/DLQ | 2 | — | G6 | 未开始 |
+| S6 Retry/DLQ | 2 | — | G6 | 已完成（通过） |
 | S7 并发与可靠性 | 2.5 | — | G7 | 未开始 |
 | S8 可观测性与交付 | 3 | — | G8 | 未开始 |
 | 缓冲 | 2 | — | — | — |
@@ -203,7 +203,20 @@
   - 存储格式与恢复单测：`TestOffsetRecordRoundTripAndValidation`（正常/最大 Group+Topic/保留 Topic 名往返、非法字段拒绝、每个截断前缀判定 `ErrIncompleteRecord`、坏 Magic/Version/Reserved/Length/CRC/长度不一致判定 `ErrCorruptRecord`）、`TestOffsetsLogAppendReopenAndLatest`（多次追加同 Key 取最新、相同位点允许、重开恢复、关闭后拒绝写入）、`TestOffsetsLogRecoveryClassification`（合法不完整尾部截断并继续追加、坏前缀/CRC 损坏不截断、位点回退报损坏与字节位置、非法长度、空文件）、`TestOffsetsLogReadHelpers`。
   - 既有回归与强杀恢复：S1～S4 全部测试适配后通过；`tests/recovery` 20 轮真实 Broker 子进程强制终止恢复流程在每轮恢复校验中按 S5 语义 ACK 读取后继续通过。
 - 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
-- 阶段边界：NACK、重试、指数退避与 DLQ 仍按计划在 S6 实现（当前 NACK 返回 `NOT_IMPLEMENTED`，`FetchRecord.Attempt` 恒为 0）；HTTP 管理接口与 Prometheus 指标在 S8 实现。
+- 阶段边界：NACK、重试、指数退避与 DLQ 在 S6 实现（本记录为 S5 时点状态）；HTTP 管理接口与 Prometheus 指标在 S8 实现。
+
+### S6 / G6（2026-12-30，通过）
+
+- 实现范围：`internal/broker/retry.go` 新增 `Broker.Nack`、`NackOutcome`、指数退避 `min(initial_backoff × 2^(n-1), max_backoff)`（`RetryAfterMs` 向上取整并防溢出）与每 `(Group, Topic, Partition)` 按 Offset 记录的 RetryPending/Attempt 内存状态；第 n 次 NACK（含本次）且 `n <= retry.max_retries` 时转入 RetryPending 并持久化返回 `RetryAfterMs`，`n > max_retries` 时先构造并写入 `__dlq.<topic>`（首次自动创建，Partition 数与原 Topic 一致、沿用原 Partition ID，经 `meta/topics.json` 原子落盘与失败回滚；沿用原分区刷盘策略），DLQ 记录复制 Key/Value/MessageID、Timestamp 为 DLQ 写入时间、过滤原 `gomq-` Header 并附加 9 个 `gomq-dlq-*` 元数据 Header，DLQ 写入成功后才追加 `offsets.log` 提交原 Offset；DLQ/offsets/读取失败均返回 `ErrStorageFailure` 且不修改内存状态（允许后续重投产生重复 DLQ，不丢失原消息）。`internal/broker/consumer.go` 的 `consumerState` 增加 `retries` 并纳入会话释放/空闲超时/Fencing 清理；存在 RetryPending 时 FETCH 暂停新消息，未到退避返回等待期限由长轮询唤醒，到期只重投待重试集合中 Offset 最小的一条并携带 `Attempt`；ACK 成功后清除对应 RetryPending；`model.Message.Attempt` 传递投递 Attempt 且不写入 WAL。`internal/broker/broker.go` 抽取 `createTopicLocked` 复用用户 Topic 与 DLQ Topic 创建。`internal/network` 落地 NACK 处理/校验/编码与状态映射（非 Owner `NOT_PARTITION_OWNER`、不在途 `INVALID_ACK_OFFSET`、错误信息超过 512 字节 `INVALID_REQUEST`、DLQ/offset 失败 `STORAGE_ERROR`），FETCH 返回真实 Attempt；`pkg/client` 新增同步 `Nack` 与 `NackResult`。
+- G6 验收证据（Demo 3，自动化）：
+  - 毒消息重试 3 次后进入 DLQ 且元数据完整：`TestNackRetryBackoffThenDLQAndOrdering` 配置 `max_retries=3`、`initial=120ms`、`max=300ms`，首次投递 `Attempt=0`，4 次 NACK 依次得到 `Attempt/RetryAfterMs/WillRetry/DeadLettered/CommittedOffset` = `1/120/true/false/0`、`2/240/true/false/0`、`3/300/true/false/0`、`4/0/false/true/1`（3 次重试后第 4 次失败转 DLQ，累计失败次数 `gomq-dlq-attempts=4`）；断言 DLQ Topic `__dlq.orders` 与原 Topic 同为 2 个分区、消息落在原 partition 1、ID/Key/Value 复制、Timestamp 为 DLQ 写入时间，且 `gomq-dlq-original-topic=orders`、`original-partition=1`、`original-offset=0`、`original-timestamp` 等于原消息 Unix 毫秒、`original-message-id=poison-id`、`-group=g`、`-error=disk full final`、`-attempts=4`、`-failed-at` 等于 DLQ 消息 Timestamp，原用户 Header `trace` 保留、原 `gomq-injected` 被过滤；`TestConsumerNetworkNackRetryAndDLQ` 通过真实 TCP SDK 复现 `NACK → 退避后重投 Attempt=1 → NACK → DLQ → 继续消费正常消息`，校验 DLQ Header 与非 Owner/失效 Offset 状态码。
+  - 正常消息顺序不被打乱与阻塞式重试：`TestNackRetryBackoffThenDLQAndOrdering` 在毒消息 backoff 期间立即 FETCH 返回空（即使 offset 1、2 已存在且可投递），长轮询约 120ms 后仅返回毒消息 `Attempt=1` 而不返回正常消息；毒消息 DLQ 后正常消息 offset 1、2 以 `Attempt=0` 升序投递并 ACK 提交到 3。`TestNackValidationOwnershipAndOutOfOrderRetry` 验证乱序 NACK 非头 Offset 时记录独立重试项、重复 NACK 非法、重投仅返回该 Offset `Attempt=1`，ACK 连续水位后清除 RetryPending 与 In-flight。`TestRetryBackoffCalculation` 验证退避 20ms→40ms→50ms（上限）及大 Attempt 不溢出。
+  - 重启/中断后未确认消息重新投递：`TestNackRetryStateResetOnReleaseFencingAndRestart/release_and_fencing_reset_attempt_to_initial_delivery` 验证 NACK 进入 500ms 退避后释放会话/同 ClientID Fencing 均清空 RetryPending，下一次 FETCH 立即按 `Attempt=0` 重投；`/restart_redelivers_unacknowledged_retry_with_attempt_reset` 验证 NACK 后优雅关闭并重启 Broker，未提交 offset 0、1 以 `Attempt=0` 重投、CommittedOffset=0、HighWatermark=2（所有权/In-flight/Retry 均为内存状态，提交位点不回退）。
+  - 故障窗口与 DLQ 失败语义：`TestNackDLQCreationFailureKeepsStateAndRetries` 通过占用 `__dlq.orders` 路径使 DLQ Topic 创建失败，NACK 返回 `ErrStorageFailure`、Topic 未注册且 `meta/topics.json` 回滚、原 Offset 仍在 In-flight、committed/offsets.log 不变，清除阻塞后再次 NACK 成功转入 DLQ 并提交 offset 0；`TestNackExistingDLQWriteFailureKeepsState` 关闭已存在 DLQ 分区日志模拟写失败，g2 的 NACK 返回 `ErrStorageFailure` 且状态/位点/DLQ 条数保持；`TestNackOffsetsFailureAfterDLQAllowsDuplicate` 在 DLQ 写入后关闭 offsets 日志模拟崩溃窗口 [1]→[2]，NACK 返回 `ErrStorageFailure` 且内存状态不变、DLQ 已有 1 条，重开 offsets 日志再次 NACK 成功并产生第 2 条 DLQ（元数据原 offset/attempts/group/error 一致，`CommittedOffset=1` 仅推进一次）；`TestNackValidationOwnershipAndOutOfOrderRetry` 与 `TestHandshakeAndCommandState` 覆盖参数/所有权/超大错误信息校验。
+  - 客户端与协议：`TestClientNackRoundTrip`（NACK 请求字段编码与响应结果解码）、`TestClientValidatesArgumentsBeforeNetwork`（超长错误信息本地拒绝）、`TestConsumerNetworkNackRetryAndDLQ`（SDK Nack + 真实 TCP 重试/DLQ/状态码）通过。
+  - 设计取舍与崩溃窗口写入文档：`design-decisions.md` D9 增补 S6 实现说明（内存重试状态、无后台调度 Goroutine、最小 Offset 优先与 Head-of-line 阻塞代价、DLQ 先写后提交、允许重复），`message-lifecycle.md` 第 4/6/9 节与 `protocol.md` NACK 语义同步；锁顺序调整为 `b.mu → consumerMu → 分区内部锁`，DLQ Topic 创建在释放 `consumerMu` 后执行并复核状态。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
+- 阶段边界：S6 不引入后台重试 Worker、全局延迟队列或额外外部依赖；S7 负责综合并发/故障注入/Race/Goroutine 泄漏验收，S8 实现 HTTP 管理接口与 Prometheus 指标。
 
 ## 8. 仓库与提交约定
 

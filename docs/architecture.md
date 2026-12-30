@@ -1,6 +1,6 @@
 # GoMQ 架构设计
 
-> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / ACK / Owner 租约 / offsets.log 已落地）
+> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / ACK / Owner 租约 / offsets.log 与 S6 Retry / DLQ 已落地）
 > 关联文档：[protocol.md](protocol.md) · [storage.md](storage.md) · [message-lifecycle.md](message-lifecycle.md) · [design-decisions.md](design-decisions.md) · [development-plan.md](development-plan.md)
 
 ## 1. 定位与边界
@@ -37,7 +37,7 @@ v1.0 明确不做：多节点集群、Raft、跨节点复制、多副本容灾�
 │                           Broker Layer                              │
 │  internal/broker: Lifecycle · Topic/Partition Registry              │
 │  internal/broker/consumer.go (S5): Consumer State · Ownership       │
-│  internal/retry (S6): Retry Manager · DLQ Writer                    │
+│  internal/broker/retry.go (S6): Retry State · DLQ Writer            │
 └───────────────┬─────────────────────────────────────────────────────┘
                 ▼
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -76,12 +76,11 @@ gomq/
 │   ├── gomqctl/       # 运维/演示 CLI（S2 起，S8 完善）
 │   └── benchmark/     # 压测入口（S8）
 ├── internal/
-│   ├── broker/        # Broker 生命周期、Topic/Partition、Consumer Group 状态（consumer.go）
+│   ├── broker/        # Broker 生命周期、Topic/Partition、Consumer Group 状态（consumer.go）、重试与 DLQ（retry.go）
 │   ├── config/        # 默认值 + YAML + 环境变量 + 启动参数 + 校验
 │   ├── model/         # Message / Topic / Partition / ConsumerGroup 领域类型与校验
 │   ├── network/       # TCP Server、帧编解码、连接、请求分发
 │   ├── storage/       # WAL/Segment/Index/Recovery、Topic 元数据、Offsets 日志
-│   ├── retry/         # 重试调度与 DLQ 写入（S6）
 │   └── observability/ # slog 日志、Prometheus 指标
 ├── pkg/
 │   ├── client/        # Go 客户端 SDK
@@ -146,19 +145,19 @@ Consumer ──NACK──▶ Retry Manager：尝试次数 +1
 
 | 机制 | 使用位置 | 说明 |
 |---|---|---|
-| Goroutine | 每连接读/写循环、每分区 Writer、后台恢复/重试任务 | 每个 Goroutine 都有明确退出路径，由 Context 或连接关闭驱动 |
+| Goroutine | 每连接读/写循环、每分区 Writer | 每个 Goroutine 都有明确退出路径，由 Context 或连接关闭驱动；S5/S6 不引入后台重试/租约计时 Goroutine，到期状态由 FETCH 长轮询与请求路径惰性清理 |
 | Channel | 发布请求交给 Partition Writer、批量提交队列、关闭信号 | 用于传递所有权与任务；不把全部逻辑塞进 Channel |
-| Mutex / RWMutex | Broker 状态、Topic 注册表、Group 状态、In-flight 表 | 保护短临界区；磁盘 IO 与网络 IO 不持锁（Topic 创建除外） |
+| Mutex / RWMutex | Broker 状态、Topic 注册表、Group 状态、In-flight/Retry 表 | 保护短临界区；DLQ Topic 创建在释放 consumerMu 后按全局锁顺序执行，DLQ 追加与 offsets 提交在相应状态锁下同步完成 |
 | Atomic | 计数器、指标、状态快照 | 轻量计数与无锁读 |
 | Context | 请求超时、优雅关闭、长轮询 FETCH | 取消信号向下传递，阻塞操作必须可中断 |
-| Worker Pool | 后台重试、DLQ 写入等并发受限任务 | 避免无界 Goroutine |
+| Worker Pool | 当前 v1.0 重试/DLQ 不引入独立 Worker Pool | DLQ 写入复用目标分区 WAL Writer；重试到期由长轮询唤醒后同步重投 |
 
 并发原则：
 
 - **同一 Partition 写入串行、跨 Partition 并行**。
 - **同一 Consumer Group 的同一 Partition 同一时刻只有一个 Owner Consumer**；但该 Consumer 可持有有限数量（`consumer.max_inflight`）的在途消息。
 - **不按最大 ACK 推进位点**：只提交连续水位（见消息生命周期文档）。
-- 所有锁获取顺序固定：Broker → Topic/Partition → Group/In-flight，禁止反向持锁。
+- 全局锁顺序：`b.mu`（Broker/Topic 注册表）→ `consumerMu`（Group/In-flight/Retry）→ 分区内部短锁；持有 `consumerMu` 的路径不获取 `b.mu`（NACK 需创建/查找 DLQ Topic 时先释放 `consumerMu`，创建后重新加锁并复核所有权、In-flight 与 Attempt 状态）；`p.append`/`p.read` 不获取 Broker 或消费组锁。
 
 ## 6. 生命周期与优雅关闭
 
@@ -182,14 +181,15 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（每次 ACK 水位推进已即时 `fsync`），关闭顺序在此冻结。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（每次 ACK 水位推进已即时 `fsync`）；S6 的重试与 DLQ 写入均在请求处理路径内完成（无独立后台重试 Goroutine/队列），DLQ 本地副本已按分区刷盘策略落盘，offsets 每次推进即时 `fsync`，关闭顺序不变。
 
 ## 7. 错误模型
 
 - 内部错误使用 `errors.Is/As` 可判定的哨兵错误或类型化错误，并携带上下文（topic、partition、offset、file、position）。
 - 协议层错误映射为 [protocol.md](protocol.md) 中的状态码；未知内部错误统一返回 `INTERNAL_ERROR`，不回传堆栈或敏感路径。
 - 存储层错误区分：参数/配置错误、非法的持久化状态（损坏）、临时 IO 错误。**磁盘写入或 `fsync` 失败绝不能向 Producer/Consumer 返回成功。** S3 中分区 WAL 写/刷盘失败后进入粘性失败状态（`ErrStorageFailed`），该批次及其后的写入均失败；S5 中 `offsets.log` 写/刷盘失败同样保持内存位点不变、回滚文件并粘性失败；Broker 以 `ErrStorageFailure` / `ErrMessageTooLarge` 暴露，协议层分别映射为 `STORAGE_ERROR` / `MESSAGE_TOO_LARGE`，不向客户端泄露内部路径。
-- Consumer 错误模型（S5）：非 Owner 的 FETCH 返回 `PARTITION_OWNED_BY_OTHER`，非 Owner 的 ACK 返回 `NOT_PARTITION_OWNER`，非法/不在途 ACK 返回 `INVALID_ACK_OFFSET`；租约到期或连接断开释放的所有权与在途状态不持久化，已提交位点保留。
+- Consumer 错误模型（S5）：非 Owner 的 FETCH 返回 `PARTITION_OWNED_BY_OTHER`，非 Owner 的 ACK/NACK 返回 `NOT_PARTITION_OWNER`，非法/不在途 ACK 或 NACK 返回 `INVALID_ACK_OFFSET`；租约到期或连接断开释放的所有权与在途状态不持久化，已提交位点保留。
+- 重试/DLQ 错误模型（S6）：NACK 错误信息超过 512 字节返回 `INVALID_REQUEST`；DLQ Topic 创建/写入、DLQ 源消息读取或原 Offset `offsets.log` 提交失败统一以 `ErrStorageFailure` 暴露并映射为 `STORAGE_ERROR`，内存状态（In-flight、RetryPending、Acked、CommittedOffset）保持调用前状态，原消息可按可见性/重试流程再次投递，DLQ 允许重复但不丢失原消息。
 - 启动恢复遇到不可自动修复的损坏时**快速失败**（fail fast），日志给出 topic、partition、Segment 文件与字节位置；只有最后一个 Segment 末尾物理不完整且从未确认的记录会被自动截断，完整记录 CRC 错误或中间损坏一律拒绝启动。
 - 启动恢复日志记录每个分区的恢复耗时与修复统计（`recovery_duration`、`truncated_bytes`、`indexes_rebuilt`、`next_offset`），失败路径同样记录耗时与错误。
 
@@ -241,3 +241,12 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - `internal/network`：每连接分配唯一 sessionID 并在 CONNECT 时绑定 ClientID、触发同 ClientID Fencing 所有权转移；FETCH/ACK/HEARTBEAT 携带会话身份；连接清理释放该 sessionID 持有的所有权；补充 `PARTITION_OWNED_BY_OTHER` 与 `NOT_PARTITION_OWNER` 错误状态映射；NACK 仍返回 `NOT_IMPLEMENTED`（S6 实现）。
 - `internal/broker` 启动校验：恢复的 `offsets.log` 必须引用已存在的 Topic/Partition 且 `CommittedOffset <=` 分区高水位，否则启动失败并关闭已打开资源；关闭时在分区日志之后关闭 offsets 日志。
 - 测试覆盖：乱序 ACK 连续水位与持久化、Group 隔离、窗口满立即返回、可见性超时重投与长轮询唤醒、心跳保活但不延长可见性、空闲租约过期、断连重投、同 ClientID Fencing、offsets 重启恢复、启动校验失败（未知 Topic/Partition、位点超出高水位、CRC 损坏）与合法尾部修复、offsets 写/同步失败粘性与事务性；真实 TCP 连接下的乱序 ACK/Group 隔离/断连/Fencing/可见性重投集成测试；S4 强制终止恢复测试适配 ACK 流程后保持通过。
+
+## 14. S6 已落地范围
+
+- `internal/broker/retry.go`：`Broker.Nack` 与 `NackOutcome`、指数退避计算（`min(initial × 2^(n-1), max)`，毫秒向上取整）、每分区按 Offset 记录的 RetryPending/Attempt 内存状态与最小 Offset 优先重投、`__dlq.<topic>` 首次使用自动创建（Partition 数与原 Topic 一致，沿用原 Partition ID，经 `meta/topics.json` 原子持久化与失败回滚）、DLQ 记录构造（复制 Key/Value/MessageID、Timestamp 为 DLQ 写入时间、过滤原 `gomq-` Header 并追加 9 个 `gomq-dlq-*` 元数据 Header）、先写入 DLQ 再提交原 Offset 的崩溃一致顺序，以及 DLQ/offsets/读取失败时不修改内存状态。
+- `internal/broker/consumer.go`：`consumerState` 增加 `retries` 状态并纳入会话释放、空闲超时、同 ClientID Fencing 清理；`selectFetchMessagesLocked` 在存在 RetryPending 时暂停新消息，退避未到期返回等待期限（长轮询唤醒）、到期仅重投最小 Offset 并携带 Attempt；ACK 成功后清除对应 RetryPending；`model.Message.Attempt` 传递投递 Attempt，不写入 WAL 记录。
+- `internal/broker/broker.go`：抽取 `createTopicLocked` 供用户 `CreateTopic` 与内部 DLQ Topic 创建复用（统一元数据/目录/打开/失败回滚流程）。
+- `internal/network`：NACK 命令落地（解析、错误信息 512 字节校验、Broker 调用、NACK 结果编码与状态映射），`ERR_INVALID_NACK_MESSAGE → INVALID_REQUEST`，FETCH 返回消息携带 Attempt；非 Owner NACK 返回 `NOT_PARTITION_OWNER`，不在途 Offset 返回 `INVALID_ACK_OFFSET`，DLQ/offset 失败返回 `STORAGE_ERROR`。`pkg/client` 新增同步 `Nack` 方法与 `NackResult`。
+- 设计取舍：继续采用 D9 顺序阻塞重试（Head-of-line），不引入全局延迟队列/后台重试 Worker；退避与重试计数仅内存保存，断连/Fencing/重启后按首次投递重投。完整崩溃窗口与幂等键见 [message-lifecycle.md](message-lifecycle.md) 第 6 节。
+- 测试覆盖：指数退避与上限、重试 3 次后第 4 次失败转 DLQ 的完整 Attempt/RetryAfterMs/CommittedOffset 序列、重试期间暂停新消息且长轮询按退避到期唤醒、正常消息顺序与 ACK 恢复、DLQ 元数据 Header 完整性与 `gomq-` 原 Header 过滤、DLQ Topic 分区布局、所有权/非法 Offset/超大错误信息校验、乱序 NACK 与 ACK 清除重试状态、断连释放/Fencing/重启后 Attempt 重置、最大重试为 0 的立即 DLQ、DLQ Topic 创建失败回滚与状态保持、已存在 DLQ 日志写失败状态保持、DLQ 写入后 offsets 提交失败允许重试产生重复 DLQ；真实 TCP 客户端 NACK 重试→DLQ→继续消费正常消息的全链路测试，SDK `Nack` 编解码与参数校验测试。

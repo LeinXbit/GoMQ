@@ -1,6 +1,6 @@
 # GoMQ 消息生命周期与可靠性语义
 
-> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / In-flight / ACK / offsets.log 语义已实现）
+> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / In-flight / ACK / offsets.log 与 S6 Retry / DLQ 语义已实现）
 > 关联：[architecture.md](architecture.md) · [protocol.md](protocol.md) · [storage.md](storage.md)
 
 本文档回答六个核心问题：消息投递状态如何流转、In-flight 如何管理、ACK 与 Offset 如何持久化、Retry/DLQ 的崩溃窗口如何界定、Topic/Partition 如何恢复、Producer 重试与重复消息的边界在哪里。
@@ -88,7 +88,7 @@ v1.0 不做动态 Rebalance，采用**静态声明式分配 + 单 Owner 租约**
 - **可见性超时（Visibility Timeout）**：每条消息被 FETCH 返回时登记租约，截止时间为 `now + consumer.visibility_timeout`（默认 30s）。到期仍未 ACK/NACK 的消息从 In-flight 移除，重新变为可投递状态；后续 FETCH 会优先重投这些 Offset。
 - 窗口已满时，新的 FETCH 立即返回 `OK, Count=0`（不阻塞等待 ACK）。
 - FETCH 选取消息的算法（从 `CommittedOffset` 起顺序扫描）：
-  1. 若该分区存在 `RetryPending` 记录且未到退避时间：返回空；到期则仅重投该 Offset；
+  1. 若该分区存在任意 `RetryPending` 记录且未到退避时间：返回空（长轮询在最近退避到期时唤醒）；到期后仅重投待重试集合中 Offset 最小的一条，期间不返回新消息；
   2. 跳过 `Acked`（乱序已确认）与仍在租约内的 In-flight Offset；
   3. 其余未确认消息按 Offset 升序返回，直到达到条数/字节/窗口上限；
   4. 跳过已 Acked 的 Offset 不改变 `CommittedOffset`，水位仍受最小未确认 Offset 约束。
@@ -121,6 +121,8 @@ ACK 状态:      ✓   ✓   ✗   ✓   ✓
 
 > S5 实现说明：Owner 会话租约、In-flight 可见性截止时间与乱序 Acked 集合均只驻留内存；租约/可见性到期在下一次访问该分区状态（或 FETCH 长轮询按最近到期时间唤醒）时清理并唤醒等待者。HEARTBEAT 与连续有效的 FETCH 只续期 Owner 会话租约，不延长单条消息固定的可见性截止时间；会话断开、空闲超时或同 ClientID Fencing 会清除未提交的乱序 Acked 与 In-flight（已提交位点保留），未 ACK 消息按 At-least-once 重投。
 
+> S6 实现说明：RetryPending 与 Attempt 以 Offset 为键保存在对应 `(Group, Topic, Partition)` 的内存状态中（并发乱序 NACK 时可同时存在多条，FETCH 优先处理 Offset 最小的一条并暂停该分区新消息）；退避到期没有独立后台计时器，由 FETCH 长轮询按最近退避/可见性截止时间唤醒并在访问时惰性重投。NACK、消息可见性到期、会话释放/空闲超时/Fencing 或 Broker 重启都不会自动增加 Attempt：释放/Fencing/重启清除重试状态后按首次投递（`Attempt = 0`）重投，可见性到期重投保持当前 Attempt。DLQ Topic `__dlq.<topic>` 在第一次需要转入 DLQ 时自动创建并写入 `meta/topics.json`（Partition 数与原 Topic 一致）；DLQ 写入沿用该分区 WAL 的刷盘策略，不额外引入后台 Worker，写入成功后才提交原 Offset 到 `offsets.log`；任一环节失败都保持内存状态不变，原消息仍可重投。
+
 ## 6. Retry 与 DLQ 的语义和崩溃窗口
 
 ### 6.1 策略
@@ -129,7 +131,7 @@ ACK 状态:      ✓   ✓   ✗   ✓   ✓
 - 第 n 次 NACK（`Attempt = n`）：
   - `n <= max_retries`：进入 `RetryPending`，退避 `min(initial_backoff × 2^(n-1), max_backoff)`；退避期间**暂停该分区新消息的 FETCH**，到期后仅重投该 Offset，`Attempt = n`。
   - `n > max_retries`：写入 DLQ 并持久化，随后将原 Offset 视为已确认，推进连续水位。
-- 顺序语义：由于重试期间暂停新消息投递，同一 Partition 内正常消息不会被“跳过失败消息”继续消费；`CommittedOffset` 也始终停在失败 Offset 之前，直到其 ACK 或转入 DLQ。代价是失败消息会阻塞该分区（Head-of-line），这是 v1.0 为简化顺序保证与可靠性而明确接受的取舍（见 `design-decisions.md`）。
+- 顺序语义：由于重试期间暂停新消息投递，同一 Partition 内正常消息不会被“跳过失败消息”继续消费；`CommittedOffset` 也始终停在失败 Offset 之前，直到其 ACK 或转入 DLQ。代价是失败消息会阻塞该分区（Head-of-line），这是 v1.0 为简化顺序保证与可靠性而明确接受的取舍（见 `design-decisions.md` D9）。同一次 FETCH 可能已把后续多条消息返回给 Consumer 进入 In-flight；这些已投递消息不会被 Broker 撤回，但重试未解决前不会再返回新的消息，重试集合按最小 Offset 优先重投，已投递消息在可见性到期后也会在重试解除后按序重投。
 
 ### 6.2 DLQ 设计
 
@@ -211,6 +213,7 @@ Producer ──PUBLISH──▶ Broker 写入 WAL（按 sync_policy 刷盘）─
 | ACK 响应丢失 | Consumer 重发 ACK（幂等）或消息重投 | 可能重复，不丢 |
 | DLQ 写入后崩溃 | 原消息重投，可能再次进入 DLQ | DLQ 可能重复，不丢 |
 | 磁盘写入/fsync 失败 | 返回 `STORAGE_ERROR`，不返回成功 | 不确认；由调用方重试或告警 |
+| 重试等待期间断连/重启 | 释放所有权或重启清空内存重试状态 | 原消息按首次投递重投（Attempt=0），可能重复，不丢 |
 
 ## 10. v1.0 明确不提供的能力
 

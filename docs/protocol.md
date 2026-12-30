@@ -103,7 +103,7 @@ GoMQ 采用**双平面**通信：
 | 18 | INTERNAL_ERROR | Broker 内部错误 |
 | 19 | TIMEOUT | 操作超时 |
 | 20 | NOT_RUNNING | Broker 未处于运行状态 |
-| 21 | NOT_IMPLEMENTED | 命令/能力在当前阶段尚未实现（S5 中 NACK 仍返回此状态，S6 实现重试与 DLQ） |
+| 21 | NOT_IMPLEMENTED | 命令/能力在当前版本尚未实现（保留给未来扩展；v1.0 S6 起全部命令已实现） |
 
 ### 1.6 帧解析与错误处理
 
@@ -128,7 +128,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 - `CONNECTED` 状态再次 `CONNECT` 不重置会话。
 - 连接断开（检测到 EOF/RST/写失败/空闲超时）后：立即释放该连接持有的全部分区所有权，并清除相关在途记录；未 ACK 消息由后续 Owner 重新拉取。
 
-> **阶段性说明（S5 已落地部分）**：S3 已将分区日志替换为磁盘 WAL + Segment + 稀疏索引；S4 已实现启动恢复（自动截断最后一个 Segment 的合法不完整尾部，中间损坏/CRC 错误拒绝启动并报告位置）；S5 已实现 Consumer Group 静态所有权（首 FETCH 声明 Owner、同 ClientID 重连 Fencing 转移所有权、连接断开或空闲超时释放）、每分区有限 In-flight 窗口与可见性租约、乱序 ACK 连续水位以及 `consumer_offsets/offsets.log` 持久化恢复：FETCH 不再自动推进提交位点，ACK 仅 Owner 可发，仅连续水位前进时追加并 `fsync` offsets 记录后才返回新 `CommittedOffset`；`offsets.log` 或启动校验失败返回 `STORAGE_ERROR` 或使 Broker fail fast 启动失败。发布/刷盘/读取失败返回 `STORAGE_ERROR`，单条消息超过 `max_message_size` 返回 `MESSAGE_TOO_LARGE`；NACK 仍返回 `NOT_IMPLEMENTED`，重试、退避与 DLQ 由 S6 实现。
+> **阶段性说明（S6 已落地）**：S3 已将分区日志替换为磁盘 WAL + Segment + 稀疏索引；S4 已实现启动恢复（自动截断最后一个 Segment 的合法不完整尾部，中间损坏/CRC 错误拒绝启动并报告位置）；S5 已实现 Consumer Group 静态所有权、有限 In-flight 窗口、乱序 ACK 连续水位与 `consumer_offsets/offsets.log` 持久化恢复；S6 已实现 NACK 消费失败上报、每分区顺序退避重试、超限转入自动创建的 `__dlq.<topic>` 与 DLQ 元数据 Header：第 `n` 次 NACK 且 `n <= retry.max_retries` 时进入 RetryPending 并暂停该分区新消息拉取，`n > retry.max_retries` 时先写入 DLQ 再提交原 Offset。发布/刷盘/读取/offsets/DLQ 失败返回 `STORAGE_ERROR`，单条消息超过 `max_message_size` 返回 `MESSAGE_TOO_LARGE`。重试与崩溃窗口语义见 [message-lifecycle.md](message-lifecycle.md) 第 6 节。
 
 ## 2. 命令体定义
 
@@ -224,7 +224,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 - 同组同一 Partition 同一时刻只允许一个 Owner；不同 Group 相互独立。
 - FETCH 不推进 `CommittedOffset`；返回消息后，Broker 将这些 Offset 记入该 Group 的 In-flight 表并设置可见性租约（`consumer.visibility_timeout`）。
 - 从 `CommittedOffset` 起顺序选择消息，跳过 `Acked` 与仍在可见性租约内的 In-flight；In-flight 窗口（`consumer.max_inflight`）已满时立即返回 `OK, Count = 0`（不阻塞等待 ACK）。
-- 存在待重试消息（RetryPending）时，只允许重投该消息，不返回新消息（S6 实现，见消息生命周期文档）。
+- 存在任意待重试消息（RetryPending）时，暂停返回新消息：未到退避时间则返回空（长轮询在最近退避到期时唤醒）；到期后仅重投待重试集合中 Offset 最小的一条并携带其 `Attempt`，直到该 Offset 被 ACK 或转入 DLQ（S6 实现，见消息生命周期文档）。
 - 空闲且 `WaitTimeoutMs > 0` 时挂起等待新消息/可见性到期/ACK 释放/重试到期/超时；超时返回 `OK` 且 `Count = 0`；长轮询期间持续有效的 FETCH 保活 Owner 会话租约。
 
 响应 Payload（`Status = OK`）：
@@ -298,19 +298,18 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 
 语义：
 
-- S5 中 NACK 仍返回 `NOT_IMPLEMENTED`；重试、退避与 DLQ 在 S6 实现。
-- 仅 Owner 可 NACK，Offset 必须处于在途状态，否则返回 `INVALID_ACK_OFFSET`。
+- 仅 Owner 可 NACK，否则返回 `NOT_PARTITION_OWNER`；ErrorMessage 超过 512 字节返回 `INVALID_REQUEST`；Offset 必须处于当前 In-flight 状态，否则返回 `INVALID_ACK_OFFSET`（重复 NACK 已进入重试或已确认的 Offset 同样非法）。
 - 第 `n` 次失败（`Attempt = n`）：
-  - `n <= MaxRetries`：退避 `min(initial_backoff × 2^(n-1), max_backoff)`，`WillRetry = 1`，暂停该分区新消息拉取，到期后仅重投该 Offset（`Attempt = n`）。
-  - `n > MaxRetries`：将消息写入 DLQ Topic 并持久化，然后视原 Offset 为已确认并推进连续水位，`WillRetry = 0`、`DeadLettered = 1`。
-- 崩溃窗口语义见 [message-lifecycle.md](message-lifecycle.md) 第 6 节：允许 DLQ 重复，不允许原消息丢失。
+  - `n <= MaxRetries`：退避 `min(initial_backoff × 2^(n-1), max_backoff)`，`WillRetry = 1`、`DeadLettered = 0`、`RetryAfterMs` 为退避毫秒数（向上取整），暂停该分区新消息拉取，到期后仅重投该 Offset（`Attempt = n`）。
+  - `n > MaxRetries`：将消息写入 `__dlq.<topic>`（同原 Partition ID，附加原 Topic/Partition/Offset/Timestamp/MessageID、Group、错误原因、累计失败次数与 failed-at Header）并按其刷盘策略持久化，然后视原 Offset 为已确认并尝试推进连续水位，`WillRetry = 0`、`DeadLettered = 1`、`RetryAfterMs = 0`。
+- 写入 DLQ 或 `offsets.log` 失败返回 `STORAGE_ERROR` 且不改变内存状态（原 Offset 仍未确认，后续可重投并可能产生重复 DLQ 记录）；允许 DLQ 重复，不允许原消息丢失。详见 [message-lifecycle.md](message-lifecycle.md) 第 6 节。
 
 ### 2.6 HEARTBEAT（0x0006）
 
 - 请求 Body：空。
 - 响应 Payload：`ServerTimeMs(i64)`。
 - 作用：刷新连接会话空闲计时，并续期该连接持有的分区 Owner 会话租约；单条在途消息的可见性截止时间仍在投递时固定为 `now + consumer.visibility_timeout`，不随心跳延长（心跳只保活会话部分，避免长期不 ACK 的消息无限占用 In-flight 窗口）。
-- 连接断开或空闲超时：释放所有权，清除在途与未提交乱序 ACK；未 ACK 消息后续重新投递。
+- 连接断开或空闲超时：释放所有权，清除在途、RetryPending 与未提交乱序 ACK；未 ACK 消息后续按首次投递重新投递（Attempt 重置为 0）。
 
 ### 2.7 PING（0x0007）
 
