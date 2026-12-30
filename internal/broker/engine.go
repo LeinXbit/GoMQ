@@ -60,7 +60,16 @@ func (b *Broker) ResolvePartition(topic string, partition int32, key []byte) (in
 // PublishMessage appends a message to an explicit partition through the
 // partition WAL writer (S3). Success is returned only after the record is
 // fsynced according to storage.sync_policy.
-func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int32, msg *model.Message) (PublishOutcome, error) {
+func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int32, msg *model.Message) (out PublishOutcome, err error) {
+	start := time.Now()
+	metricTopic := topic
+	if model.ValidateTopicName(topic) != nil {
+		metricTopic = "_invalid"
+	}
+	defer func() {
+		b.metrics.RecordPublish(metricTopic, partition, time.Since(start), err)
+	}()
+
 	if err := ctx.Err(); err != nil {
 		return PublishOutcome{}, err
 	}
@@ -94,5 +103,6 @@ func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int
 		}
 		return PublishOutcome{}, fmt.Errorf("%w: %v", ErrStorageFailure, err)
 	}
+	b.metrics.SetStorageBytes(topic, partition, p.log.TotalSize())
 	return PublishOutcome{Partition: stored.Partition, Offset: stored.Offset, Timestamp: stored.Timestamp}, nil
 }

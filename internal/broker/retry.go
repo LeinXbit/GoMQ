@@ -136,7 +136,17 @@ func buildDLQMessage(original model.Message, group, topic string, partition int3
 //   - Any DLQ write or offsets.log failure leaves in-memory state unchanged, so
 //     the original message can be redelivered and may produce a duplicate DLQ
 //     entry (at-least-once; never lost).
-func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32, offset uint64, errorMessage string) (NackOutcome, error) {
+func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32, offset uint64, errorMessage string) (out NackOutcome, err error) {
+	metricGroup := metricGroupLabel(group)
+	metricTopic := metricTopicLabel(topic)
+	defer func() {
+		if err != nil {
+			b.metrics.RecordNack(metricGroup, metricTopic, partition, false, false, err)
+			return
+		}
+		b.metrics.RecordNack(metricGroup, metricTopic, partition, out.WillRetry, out.DeadLettered, nil)
+	}()
+
 	if err := ctx.Err(); err != nil {
 		return NackOutcome{}, err
 	}
@@ -182,6 +192,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 		delete(st.inflight, offset)
 		st.retries[offset] = retryEntry{attempts: newAttempts, nextAt: now.Add(backoff)}
 		b.broadcastConsumerLocked()
+		b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(p.log.HighWatermark(), st.committed))
 		b.consumerMu.Unlock()
 		return NackOutcome{
 			Attempt:         newAttempts,
@@ -234,6 +245,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 		delete(st.inflight, offset)
 		st.retries[offset] = retryEntry{attempts: newAttempts, nextAt: now.Add(backoff)}
 		b.broadcastConsumerLocked()
+		b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(p.log.HighWatermark(), st.committed))
 		return NackOutcome{
 			Attempt:         newAttempts,
 			MaxRetries:      uint16(maxRetries),
@@ -302,6 +314,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 	delete(st.retries, offset)
 	st.acked = newAcked
 	st.committed = newCommitted
+	b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(p.log.HighWatermark(), newCommitted))
 	b.broadcastConsumerLocked()
 	return NackOutcome{
 		Attempt:         newAttempts,

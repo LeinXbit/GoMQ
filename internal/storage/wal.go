@@ -254,6 +254,17 @@ func (l *PartitionLog) HighWatermark() uint64 {
 	return l.highWater
 }
 
+// TotalSize returns the sum of committed segment log sizes in bytes.
+func (l *PartitionLog) TotalSize() int64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	var total int64
+	for _, seg := range l.segments {
+		total += seg.Size
+	}
+	return total
+}
+
 // NextOffset is an alias of HighWatermark in S3 (consumer offsets are S5).
 func (l *PartitionLog) NextOffset() uint64 {
 	return l.HighWatermark()

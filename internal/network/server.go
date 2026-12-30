@@ -14,6 +14,7 @@ import (
 
 	"github.com/LeinXbit/GoMQ/internal/broker"
 	"github.com/LeinXbit/GoMQ/internal/config"
+	"github.com/LeinXbit/GoMQ/internal/observability"
 	"github.com/LeinXbit/GoMQ/internal/version"
 	"github.com/LeinXbit/GoMQ/pkg/protocol"
 )
@@ -40,6 +41,8 @@ type Server struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	wg           sync.WaitGroup
+
+	metrics *observability.Metrics
 }
 
 // NewServer creates a TCP server bound to the broker's configuration.
@@ -59,6 +62,18 @@ func NewServer(b *broker.Broker, logger *slog.Logger) (*Server, error) {
 		conns:        make(map[*conn]struct{}),
 		sessions:     make(map[string]*conn),
 	}, nil
+}
+
+// SetMetrics attaches an optional Prometheus metrics collector. It should be
+// called before Start; passing nil disables instrumentation.
+func (s *Server) SetMetrics(m *observability.Metrics) {
+	s.mu.Lock()
+	s.metrics = m
+	conns := len(s.conns)
+	sessions := len(s.sessions)
+	s.mu.Unlock()
+	m.SetActiveConnections(conns)
+	m.SetActiveSessions(sessions)
 }
 
 // Start begins listening on broker.host:broker.port.
@@ -209,6 +224,7 @@ func (s *Server) acceptLoop(ln net.Listener) {
 		}
 		cn := newConn(s, nc)
 		s.conns[cn] = struct{}{}
+		s.metrics.SetActiveConnections(len(s.conns))
 		s.wg.Add(1)
 		s.mu.Unlock()
 
@@ -228,6 +244,8 @@ func (s *Server) removeConn(cn *conn) {
 	if cn.clientID != "" && s.sessions[cn.clientID] == cn {
 		delete(s.sessions, cn.clientID)
 	}
+	s.metrics.SetActiveConnections(len(s.conns))
+	s.metrics.SetActiveSessions(len(s.sessions))
 	s.mu.Unlock()
 }
 
@@ -241,6 +259,7 @@ func (s *Server) registerSession(cn *conn, clientID string) (fenced bool) {
 	}
 	cn.clientID = clientID
 	s.sessions[clientID] = cn
+	s.metrics.SetActiveSessions(len(s.sessions))
 	s.mu.Unlock()
 	if old != nil {
 		old.close()

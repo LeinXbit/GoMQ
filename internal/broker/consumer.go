@@ -233,7 +233,17 @@ func (b *Broker) Heartbeat(ctx context.Context) error {
 //     wait elapses or ctx ends.
 //   - While a retry is pending for the partition, only the lowest pending retry
 //     offset is eligible after its backoff; new messages are paused (S6).
-func (b *Broker) Fetch(ctx context.Context, group, topic string, partition int32, maxCount int, maxBytes int64, wait time.Duration) (FetchOutcome, error) {
+func (b *Broker) Fetch(ctx context.Context, group, topic string, partition int32, maxCount int, maxBytes int64, wait time.Duration) (out FetchOutcome, err error) {
+	start := time.Now()
+	metricGroup := metricGroupLabel(group)
+	metricTopic := metricTopicLabel(topic)
+	defer func() {
+		b.metrics.RecordFetch(metricGroup, metricTopic, partition, len(out.Messages), time.Since(start), err)
+		if b.metrics != nil && err == nil {
+			b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(out.HighWatermark, out.CommittedOffset))
+		}
+	}()
+
 	if err := ctx.Err(); err != nil {
 		return FetchOutcome{}, err
 	}
@@ -498,7 +508,14 @@ func messageFootprint(m model.Message) int64 {
 // new value is returned. Offsets below committed and repeated ACKs are
 // idempotent; unknown offsets return ErrInvalidAckOffset; non-owners return
 // ErrNotPartitionOwner.
-func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, offsets []uint64) (uint64, error) {
+func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, offsets []uint64) (committed uint64, err error) {
+	start := time.Now()
+	metricGroup := metricGroupLabel(group)
+	metricTopic := metricTopicLabel(topic)
+	defer func() {
+		b.metrics.RecordAck(metricGroup, metricTopic, partition, time.Since(start), err)
+	}()
+
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -598,6 +615,7 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 		delete(st.retries, off)
 	}
 	st.committed = newCommitted
+	b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(hw, newCommitted))
 	if mutated {
 		b.broadcastConsumerLocked()
 	}

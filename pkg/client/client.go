@@ -269,6 +269,60 @@ func (c *Client) Publish(ctx context.Context, topic string, partition int32, msg
 	return out, nil
 }
 
+// PublishBatch sends multiple messages to the same topic and partition in one
+// PUBLISH frame. It returns one result per input message. If any record is
+// rejected the call returns an error for the first rejected record.
+func (c *Client) PublishBatch(ctx context.Context, topic string, partition int32, msgs []Message) ([]PublishResult, error) {
+	if len(msgs) == 0 {
+		return nil, errors.New("client: at least one message is required")
+	}
+	if len(msgs) > protocol.MaxBatchCount {
+		return nil, fmt.Errorf("client: too many messages: %d (max %d)", len(msgs), protocol.MaxBatchCount)
+	}
+	records := make([]protocol.PublishRecord, len(msgs))
+	for i, msg := range msgs {
+		var ts int64
+		if !msg.Timestamp.IsZero() {
+			ts = msg.Timestamp.UnixMilli()
+		}
+		records[i] = protocol.PublishRecord{
+			Topic:     topic,
+			Partition: partition,
+			MessageID: msg.MessageID,
+			Key:       msg.Key,
+			Value:     msg.Value,
+			Headers:   msg.Headers,
+			Timestamp: ts,
+		}
+	}
+	body, err := protocol.EncodePublishRequest(protocol.PublishRequest{Records: records})
+	if err != nil {
+		return nil, err
+	}
+	payload, err := c.do(ctx, protocol.CmdPublish, body)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := protocol.DecodePublishResponse(payload)
+	if err != nil {
+		return nil, fmt.Errorf("decode PUBLISH response: %w", err)
+	}
+	if len(resp.Results) != len(msgs) {
+		return nil, fmt.Errorf("unexpected publish result count %d (want %d)", len(resp.Results), len(msgs))
+	}
+	out := make([]PublishResult, len(resp.Results))
+	for i, res := range resp.Results {
+		if res.Status != protocol.StatusOK {
+			return nil, &protocol.StatusError{Status: res.Status, Message: fmt.Sprintf("publish record %d rejected", i)}
+		}
+		out[i] = PublishResult{Partition: res.Partition, Offset: res.Offset}
+		if res.Timestamp > 0 {
+			out[i].Timestamp = time.UnixMilli(res.Timestamp).UTC()
+		}
+	}
+	return out, nil
+}
+
 // FetchMessage is one message returned by FETCH.
 type FetchMessage struct {
 	Offset    uint64

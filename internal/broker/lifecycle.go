@@ -88,6 +88,29 @@ func (b *Broker) Start(ctx context.Context) error {
 	b.topics = topics
 	b.offsetsLog = offsetsLog
 	b.state = StateRunning
+	for name, t := range topics {
+		for _, p := range t.Partitions() {
+			b.metrics.SetStorageBytes(name, p.ID, p.log.TotalSize())
+		}
+	}
+	if offsetsLog != nil {
+		for key, committed := range offsetsLog.Entries() {
+			t, ok := topics[key.Topic]
+			if !ok {
+				continue
+			}
+			p, ok := t.Partition(key.Partition)
+			if !ok {
+				continue
+			}
+			hw := p.log.HighWatermark()
+			var lag uint64
+			if hw > committed {
+				lag = hw - committed
+			}
+			b.metrics.SetConsumerLag(key.Group, key.Topic, key.Partition, lag)
+		}
+	}
 	b.log.Info("broker started", "topics", len(topics), "recovery_duration", time.Since(recoveryStart))
 	return nil
 }

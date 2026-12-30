@@ -11,6 +11,7 @@ import (
 
 	"github.com/LeinXbit/GoMQ/internal/config"
 	"github.com/LeinXbit/GoMQ/internal/model"
+	"github.com/LeinXbit/GoMQ/internal/observability"
 	"github.com/LeinXbit/GoMQ/internal/storage"
 )
 
@@ -31,6 +32,8 @@ type Broker struct {
 	consumers      map[consumerKey]*consumerState
 	consumerNotify chan struct{}
 	offsetsLog     *storage.OffsetsLog
+
+	metrics *observability.Metrics
 }
 
 // New creates a broker in StateNew. It validates cfg but does not touch disk.
@@ -61,6 +64,14 @@ func (b *Broker) State() State {
 // Config returns a copy of the broker configuration.
 func (b *Broker) Config() config.Config {
 	return b.cfg
+}
+
+// SetMetrics attaches an optional Prometheus metrics collector. It should be
+// called before Start; passing nil disables instrumentation.
+func (b *Broker) SetMetrics(m *observability.Metrics) {
+	b.mu.Lock()
+	b.metrics = m
+	b.mu.Unlock()
 }
 
 // Topic returns the runtime topic with the given name.
@@ -141,6 +152,9 @@ func (b *Broker) createTopicLocked(name string, partitions int) error {
 		return fmt.Errorf("open topic partitions: %w", err)
 	}
 	b.topics[name] = t
+	for _, p := range t.Partitions() {
+		b.metrics.SetStorageBytes(name, p.ID, p.log.TotalSize())
+	}
 	b.log.Info("topic created", "topic", name, "partitions", partitions)
 	return nil
 }
