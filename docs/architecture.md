@@ -149,7 +149,8 @@ Consumer ──NACK──▶ Retry Manager：尝试次数 +1
 | Channel | 发布请求交给 Partition Writer、批量提交队列、关闭信号 | 用于传递所有权与任务；不把全部逻辑塞进 Channel |
 | Mutex / RWMutex | Broker 状态、Topic 注册表、Group 状态、In-flight/Retry 表 | 保护短临界区；DLQ Topic 创建在释放 consumerMu 后按全局锁顺序执行，DLQ 追加与 offsets 提交在相应状态锁下同步完成 |
 | Atomic | 计数器、指标、状态快照 | 轻量计数与无锁读 |
-| Context | 请求超时、优雅关闭、长轮询 FETCH | 取消信号向下传递，阻塞操作必须可中断 |
+| Context | 请求超时、优雅关闭、长轮询 FETCH | 取消信号向下传递，阻塞操作必须可中断；连接 Context 与服务级长轮询 Context 分离，Shutdown 只取消长轮询、不取消已进入处理器的写请求 |
+| 在途请求计数 | `network.Server` 连接级 `inflight` | 每个连接串行处理 Request/Response；请求进入处理器时在 `Server.mu` 下计数，Shutdown 据其区分空闲连接（立即关闭）与在途请求（排空后关闭） |
 | Worker Pool | 当前 v1.0 重试/DLQ 不引入独立 Worker Pool | DLQ 写入复用目标分区 WAL Writer；重试到期由长轮询唤醒后同步重投 |
 
 并发原则：
@@ -158,6 +159,7 @@ Consumer ──NACK──▶ Retry Manager：尝试次数 +1
 - **同一 Consumer Group 的同一 Partition 同一时刻只有一个 Owner Consumer**；但该 Consumer 可持有有限数量（`consumer.max_inflight`）的在途消息。
 - **不按最大 ACK 推进位点**：只提交连续水位（见消息生命周期文档）。
 - 全局锁顺序：`b.mu`（Broker/Topic 注册表）→ `consumerMu`（Group/In-flight/Retry）→ 分区内部短锁；持有 `consumerMu` 的路径不获取 `b.mu`（NACK 需创建/查找 DLQ Topic 时先释放 `consumerMu`，创建后重新加锁并复核所有权、In-flight 与 Attempt 状态）；`p.append`/`p.read` 不获取 Broker 或消费组锁。
+- **关闭时在途请求排空（S7）**：每连接读循环在完整读到一个 Request 帧后登记 `inflight`，处理并写回响应后清除；`Server.Shutdown` 在 `Server.mu` 下置 `shuttingDown`、快照空闲连接并立即关闭；长轮询 FETCH 的 Context 合并连接 Context 与服务级长轮询 Context，Shutdown 取消后者使长轮询快速返回；已进入处理器的 PUBLISH/ACK/NACK 使用连接自身 Context 继续执行，响应写回后读循环发现关闭标志并退出，连接关闭并释放会话。因此不会出现“关闭时取消正在落盘的发布请求”或“等待长轮询自然超时”两类问题。
 
 ## 6. 生命周期与优雅关闭
 
@@ -169,7 +171,7 @@ New ──Start()──▶ Starting ──成功──▶ Running ──Shutdown
 New ──Shutdown()──────────────────────────────────────────────────────────┘
 ```
 
-- `Start`：创建必要目录 → 加载 Topic 元数据 → 校验/恢复各分区 WAL 与索引 → 恢复 Consumer Offsets → 进入 `Running`。S2 起网络监听由进程入口在 Broker 进入 `Running` 后创建并启动 `network.Server`，Broker 本身不直接持有 Listener；关闭时先 `Server.Shutdown` 停止接收连接并关闭现有连接，再 `Broker.Shutdown`。
+- `Start`：创建必要目录 → 加载 Topic 元数据 → 校验/恢复各分区 WAL 与索引 → 恢复 Consumer Offsets → 进入 `Running`。S2 起网络监听由进程入口在 Broker 进入 `Running` 后创建并启动 `network.Server`，Broker 本身不直接持有 Listener；关闭时先 `Server.Shutdown` 停止接收新连接/新请求、中断长轮询并排空已接收请求后关闭连接，再 `Broker.Shutdown`。
 - 启动任一步骤失败：不进入 `Running`，返回带上下文的错误，进程以非零码退出。
 
 ### 6.2 优雅关闭顺序
@@ -181,7 +183,7 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（每次 ACK 水位推进已即时 `fsync`）；S6 的重试与 DLQ 写入均在请求处理路径内完成（无独立后台重试 Goroutine/队列），DLQ 本地副本已按分区刷盘策略落盘，offsets 每次推进即时 `fsync`，关闭顺序不变。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（每次 ACK 水位推进已即时 `fsync`）；S6 的重试与 DLQ 写入均在请求处理路径内完成（无独立后台重试 Goroutine/队列），DLQ 本地副本已按分区刷盘策略落盘，offsets 每次推进即时 `fsync`；S7 明确 `Server.Shutdown` 的在途排空语义（关闭空闲连接、取消长轮询、已进入处理器的写请求完成后写回响应再关闭连接），关闭顺序不变。
 
 ## 7. 错误模型
 
@@ -250,3 +252,11 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - `internal/network`：NACK 命令落地（解析、错误信息 512 字节校验、Broker 调用、NACK 结果编码与状态映射），`ERR_INVALID_NACK_MESSAGE → INVALID_REQUEST`，FETCH 返回消息携带 Attempt；非 Owner NACK 返回 `NOT_PARTITION_OWNER`，不在途 Offset 返回 `INVALID_ACK_OFFSET`，DLQ/offset 失败返回 `STORAGE_ERROR`。`pkg/client` 新增同步 `Nack` 方法与 `NackResult`。
 - 设计取舍：继续采用 D9 顺序阻塞重试（Head-of-line），不引入全局延迟队列/后台重试 Worker；退避与重试计数仅内存保存，断连/Fencing/重启后按首次投递重投。完整崩溃窗口与幂等键见 [message-lifecycle.md](message-lifecycle.md) 第 6 节。
 - 测试覆盖：指数退避与上限、重试 3 次后第 4 次失败转 DLQ 的完整 Attempt/RetryAfterMs/CommittedOffset 序列、重试期间暂停新消息且长轮询按退避到期唤醒、正常消息顺序与 ACK 恢复、DLQ 元数据 Header 完整性与 `gomq-` 原 Header 过滤、DLQ Topic 分区布局、所有权/非法 Offset/超大错误信息校验、乱序 NACK 与 ACK 清除重试状态、断连释放/Fencing/重启后 Attempt 重置、最大重试为 0 的立即 DLQ、DLQ Topic 创建失败回滚与状态保持、已存在 DLQ 日志写失败状态保持、DLQ 写入后 offsets 提交失败允许重试产生重复 DLQ；真实 TCP 客户端 NACK 重试→DLQ→继续消费正常消息的全链路测试，SDK `Nack` 编解码与参数校验测试。
+
+## 15. S7 已落地范围
+
+- `internal/network`：`Server` 连接读取循环增加在途请求登记（每次只处理一个请求/响应，`inflight` 由 `Server.mu` 保护）；连接 Context 与服务级长轮询 Context 分离，`handleFetch` 通过 `context.AfterFunc` 合并服务关闭信号以快速取消长轮询；`Server.Shutdown` 停止接收、取消长轮询、立即关闭空闲连接，对已进入处理器的发布/确认请求排空并写回响应后退出，等待连接 Goroutine 回收且保持幂等。
+- 并发与可靠性测试：100 并发 TCP Producer（500 条 Offset 连续去重 + 消费者逐条校验 + 关闭后 Goroutine 回基线）、同 Group 4 Consumer 并发消费 4 Partition、Producer/Consumer 同 Topic 并发发布与 ACK、Broker 层并发 Topic 创建与访问、关闭时在途批量 PUBLISH 排空；显式 ACK 丢失与重发幂等、发送中断开半帧丢弃；存储层并发追加/读取继续通过。
+- `internal/storage`：基于 Heap/CPU pprof 优化读路径——`lookupIndexPosition` 由整文件读取+切片解析改为 16 字节栈缓冲 `ReadAt` 二分查找（`O(log n)`，保留索引 Header 校验、撕裂尾忽略与 `maxSize` 边界），`Read` 通过 `sync.Pool` 复用 64 KiB `bufio.Reader`，输出切片按可读范围预分配；新增 `BenchmarkPartitionLogReadSequential` 作为可复现性能基线。
+- 文档：新增 [testing.md](testing.md)，记录并发/关闭/泄漏验收、六类故障注入矩阵、Race 结果及 pprof 优化前后数据；开发计划与设计决策同步 S7 验收范围。
+- 阶段边界：S7 不新增外部依赖，不实现 Prometheus 指标、HTTP 管理 API、Docker 与 CI（属 S8）；读路径剩余文件句柄打开开销记录在 `testing.md`，留待 S8 Benchmark 阶段评估。

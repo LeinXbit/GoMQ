@@ -142,7 +142,7 @@
 | S4 Recovery | 2.5 | — | G4 | 已完成（通过） |
 | S5 ACK/位点/消费组 | 3 | — | G5 | 已完成（通过） |
 | S6 Retry/DLQ | 2 | — | G6 | 已完成（通过） |
-| S7 并发与可靠性 | 2.5 | — | G7 | 未开始 |
+| S7 并发与可靠性 | 2.5 | — | G7 | 已完成（通过） |
 | S8 可观测性与交付 | 3 | — | G8 | 未开始 |
 | 缓冲 | 2 | — | — | — |
 
@@ -217,6 +217,19 @@
   - 设计取舍与崩溃窗口写入文档：`design-decisions.md` D9 增补 S6 实现说明（内存重试状态、无后台调度 Goroutine、最小 Offset 优先与 Head-of-line 阻塞代价、DLQ 先写后提交、允许重复），`message-lifecycle.md` 第 4/6/9 节与 `protocol.md` NACK 语义同步；锁顺序调整为 `b.mu → consumerMu → 分区内部锁`，DLQ Topic 创建在释放 `consumerMu` 后执行并复核状态。
 - 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
 - 阶段边界：S6 不引入后台重试 Worker、全局延迟队列或额外外部依赖；S7 负责综合并发/故障注入/Race/Goroutine 泄漏验收，S8 实现 HTTP 管理接口与 Prometheus 指标。
+
+### S7 / G7（2026-12-30，通过）
+
+- 实现范围：`internal/network` 收敛优雅关闭语义——连接级 `inflight` 在 `Server.mu` 下登记；`Server.Shutdown` 停止接收新连接/新请求、取消 server 长轮询 Context 以快速中断阻塞 FETCH、立即关闭空闲连接；已进入处理器的 PUBLISH/ACK/NACK 使用独立连接 Context 完成并写回响应后再关闭连接，连接读循环看到关闭标志退出并释放会话；`handleFetch` 使用 `context.AfterFunc` 合并服务关闭信号。新增 100 并发 TCP Producer（500 条消息）、同 Group 4 Consumer 并发消费 4 Partition、Producer/Consumer 同 Topic 并发发布与 ACK、关闭时在途 100 条批量 PUBLISH 排空、并发 Topic 创建/访问、显式 ACK 丢失/幂等重试、发送中断开半帧丢弃测试；Broker 增加发布存储失败不推进高水位/不关闭通知通道测试。`internal/storage` 依据 pprof 优化读路径：`lookupIndexPosition` 改为 16 字节栈缓冲 `ReadAt` 二分查找，`PartitionLog.Read` 使用 `sync.Pool` 复用 64 KiB `bufio.Reader` 并按可读范围预分配输出切片；新增 `BenchmarkPartitionLogReadSequential` 作为可复现性能基线。
+- G7 验收证据（详见 [testing.md](testing.md)）：
+  - Race 全绿：`go test -race -count=1 ./...` 全部包通过；S7 新增并发/故障测试在 `-race` 下重复 3 轮通过。
+  - 无 Goroutine 泄漏：`TestConcurrent100ProducersAndGoroutineLeak` 在 100 并发 Producer + 消费者批量校验后关闭连接、Server 与 Broker，活动连接/会话归零，Goroutine 数在 3s 内回到测试前基线 +2 以内；既有 `TestShutdownReturnsGoroutinesToBaseline` 继续通过。
+  - 关闭时在途请求排空：`TestShutdownDrainsInFlightPublish` 在服务端已进入 100 条批量 PUBLISH 处理器后调用 `Server.Shutdown`，批次全部持久化并返回 Offset `0..99` 的 `OK` 结果，连接随后关闭，Broker 仍可读出 100 条；长轮询关闭仍快速返回（`TestShutdownWhileLongPoll`）。
+  - 六类故障注入全部通过（`testing.md` 第 3 节矩阵）：发送中断开 `TestFaultInjectionSendDisconnect`；消费中退出 `TestConsumerNetworkDisconnectReleasesOwnershipAndRedelivers`；Broker 异常退出 `tests/recovery/TestKill9RecoveryTwentyRounds`（20 轮真实子进程强杀）；日志尾部不完整 `TestRecoveryTruncatesIncompleteLastTailAndRebuildsIndex` 等；ACK 丢失 `TestFaultInjectionACKLost`；磁盘写失败 `TestWALWriteFailureIsSticky` / `TestSyncFailureDoesNotAckAppend` / `TestPublishStorageFailureDoesNotAdvanceHighWatermark` 等。
+  - 并发场景：100 并发 Producer Offset 唯一连续且消费者逐条校验；4 Consumer 并发消费 4 Partition 提交位点各自 30/30；同 Topic 并发发布/ACK 200 条有序无重复；并发 Topic 创建唯一 Topic 24 个、重复创建竞争仅 1 个成功、并发发布 Offset 连续；`TestConcurrentTopicCreateAndAccess` 在 `-race` 重复 3 轮通过。
+  - pprof 定位与优化：`BenchmarkPartitionLogReadSequential`（2s）优化前 `~1.81–2.09 ms/op`、`260,628 B/op`、`424 allocs/op`；Heap Profile 显示约 53.6% 累计分配来自整索引读取解析、23.7% 来自每次读新建 64 KiB `bufio.Reader`。优化后 Heap 降至 `34,180–34,572 B/op`（约 -86.6%）、`415–417 allocs/op`，耗时 `1.88–2.01 ms/op` 基本持平；CPU Profile 显示剩余热点为小批量 FETCH 打开/关闭 Segment 与索引文件的系统调用（`runtime.cgocall` 约 91%，`os.OpenFile` 约 55.9%），记录为 S8 后续优化项；Block/Mutex Profile 确认消费/发布并发下等待主要来自 WAL 组提交响应 Channel，无异常锁竞争或死锁。
+- 验证命令：`gofmt -l .` 无输出；`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
+- 阶段边界：S7 不新增外部依赖；Prometheus 指标、HTTP 管理接口、Docker/CI、标准 Benchmark 套件与 v1.0 发布留待 S8；读路径只读文件句柄缓存等系统调用级优化不在 S7 扩大范围。
 
 ## 8. 仓库与提交约定
 
