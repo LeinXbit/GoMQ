@@ -109,7 +109,13 @@ func (b *Broker) CreateTopic(ctx context.Context, name string, partitions int) e
 	if _, exists := b.topics[name]; exists {
 		return fmt.Errorf("%w: %q", ErrTopicExists, name)
 	}
+	return b.createTopicLocked(name, partitions)
+}
 
+// createTopicLocked persists topic metadata and opens a new topic. The caller
+// must hold b.mu for writing and have verified the broker is running and the
+// topic does not already exist.
+func (b *Broker) createTopicLocked(name string, partitions int) error {
 	previous := b.snapshotTopicsLocked()
 	meta := model.Topic{
 		Name:           name,

@@ -20,9 +20,11 @@ var (
 	// ErrPartitionOwnedByOther indicates FETCH was sent by a non-owner session
 	// while another active session owns the consumer partition.
 	ErrPartitionOwnedByOther = errors.New("partition owned by another consumer")
-	// ErrNotPartitionOwner indicates ACK was sent by a session that does not own
-	// the consumer partition.
+	// ErrNotPartitionOwner indicates ACK or NACK was sent by a session that
+	// does not own the consumer partition.
 	ErrNotPartitionOwner = errors.New("not partition owner")
+	// ErrInvalidNackMessage indicates a NACK error message exceeds the protocol limit.
+	ErrInvalidNackMessage = errors.New("invalid nack error message")
 	// ErrMessageTooLarge indicates the encoded storage record payload exceeds max_message_size.
 	ErrMessageTooLarge = errors.New("message too large")
 	// ErrStorageFailure indicates a partition WAL write, sync, or read failure.

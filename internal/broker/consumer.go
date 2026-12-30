@@ -17,13 +17,19 @@ type consumerKey struct {
 	partition int32
 }
 
+type retryEntry struct {
+	attempts uint16
+	nextAt   time.Time
+}
+
 // consumerState is the in-memory per-(Group,Topic,Partition) consumer state.
-// Only committed is durable (offsets.log); ownership, in-flight and
-// out-of-order ACK tracking are rebuilt after restart/disconnect.
+// Only committed is durable (offsets.log); ownership, in-flight, retry state
+// and out-of-order ACK tracking are rebuilt after restart/disconnect.
 type consumerState struct {
 	committed uint64
 	acked     map[uint64]struct{}
 	inflight  map[uint64]time.Time
+	retries   map[uint64]retryEntry
 
 	hasOwner        bool
 	ownerSessionID  uint64
@@ -92,6 +98,7 @@ func (b *Broker) consumerStateLocked(key consumerKey) *consumerState {
 		committed: committed,
 		acked:     make(map[uint64]struct{}),
 		inflight:  make(map[uint64]time.Time),
+		retries:   make(map[uint64]retryEntry),
 	}
 	b.consumers[key] = st
 	return st
@@ -104,6 +111,7 @@ func clearConsumerLeaseLocked(st *consumerState) {
 	st.ownerLastActive = time.Time{}
 	st.acked = make(map[uint64]struct{})
 	st.inflight = make(map[uint64]time.Time)
+	st.retries = make(map[uint64]retryEntry)
 }
 
 // purgeStateLocked releases an idle ownership lease after session_timeout and
@@ -147,6 +155,7 @@ func (b *Broker) AttachClientSession(clientID string, sessionID uint64) {
 		st.ownerLastActive = now
 		st.acked = make(map[uint64]struct{})
 		st.inflight = make(map[uint64]time.Time)
+		st.retries = make(map[uint64]retryEntry)
 		changed = true
 	}
 	if changed {
@@ -220,7 +229,10 @@ func (b *Broker) Heartbeat(ctx context.Context) error {
 //     maxBytes soft budget.
 //   - When the in-flight window is full, FETCH returns immediately with OK and
 //     zero messages. Otherwise long polling waits for appends, ACK/release
-//     wakeups, or the next visibility expiry until wait elapses or ctx ends.
+//     wakeups, retry backoff deadlines, or the next visibility expiry until
+//     wait elapses or ctx ends.
+//   - While a retry is pending for the partition, only the lowest pending retry
+//     offset is eligible after its backoff; new messages are paused (S6).
 func (b *Broker) Fetch(ctx context.Context, group, topic string, partition int32, maxCount int, maxBytes int64, wait time.Duration) (FetchOutcome, error) {
 	if err := ctx.Err(); err != nil {
 		return FetchOutcome{}, err
@@ -355,7 +367,7 @@ func (b *Broker) tryFetch(session sessionIdentity, key consumerKey, p *Partition
 		return base, true, nil, nil, time.Time{}, nil
 	}
 
-	messages, err := b.selectFetchMessagesLocked(st, p, hw, capacity, maxBytes)
+	messages, retryNext, err := b.selectFetchMessagesLocked(st, p, hw, capacity, maxBytes, now)
 	if err != nil {
 		return FetchOutcome{}, false, nil, nil, time.Time{}, err
 	}
@@ -379,10 +391,58 @@ func (b *Broker) tryFetch(session sessionIdentity, key consumerKey, p *Partition
 			nextExpiry = expiresAt
 		}
 	}
+	if !retryNext.IsZero() && (nextExpiry.IsZero() || retryNext.Before(nextExpiry)) {
+		nextExpiry = retryNext
+	}
 	return base, false, publishCh, consumerCh, nextExpiry, nil
 }
 
-func (b *Broker) selectFetchMessagesLocked(st *consumerState, p *Partition, hw uint64, capacity int, maxBytes int64) ([]model.Message, error) {
+// selectFetchMessagesLocked chooses messages for one FETCH.
+//
+// S6 ordering rule: while any retry entry exists for the group/partition, new
+// messages are paused. The lowest-offset pending retry is the only candidate:
+// before its backoff deadline the partition returns nothing (long-poll wakes at
+// the deadline); once due and not currently in flight it is redelivered alone
+// with its Attempt count. Normal sequential selection resumes after every
+// retry entry is resolved by ACK or DLQ.
+func (b *Broker) selectFetchMessagesLocked(st *consumerState, p *Partition, hw uint64, capacity int, maxBytes int64, now time.Time) ([]model.Message, time.Time, error) {
+	if len(st.retries) > 0 {
+		var retryOffset uint64
+		var retry retryEntry
+		first := true
+		for off, entry := range st.retries {
+			if first || off < retryOffset {
+				retryOffset = off
+				retry = entry
+				first = false
+			}
+		}
+		if now.Before(retry.nextAt) {
+			return nil, retry.nextAt, nil
+		}
+		if _, inFlight := st.inflight[retryOffset]; inFlight {
+			// The retried delivery is waiting for ACK/NACK/visibility expiry;
+			// do not deliver later messages while retry is unresolved.
+			return nil, time.Time{}, nil
+		}
+		if _, acked := st.acked[retryOffset]; acked || retryOffset < st.committed || retryOffset >= hw {
+			// Defensive: resolved retry entries are removed on ACK/DLQ; if an
+			// inconsistent entry is observed, do not deliver it again.
+			delete(st.retries, retryOffset)
+			return nil, time.Time{}, nil
+		}
+		batch, err := p.read(retryOffset, 1, 0)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("%w: read retry offset %d: %v", ErrStorageFailure, retryOffset, err)
+		}
+		if len(batch) != 1 || batch[0].Offset != retryOffset {
+			return nil, time.Time{}, fmt.Errorf("%w: retry offset %d not readable below high watermark %d", ErrStorageFailure, retryOffset, hw)
+		}
+		msg := batch[0]
+		msg.Attempt = retry.attempts
+		return []model.Message{msg}, time.Time{}, nil
+	}
+
 	var out []model.Message
 	var totalBytes int64
 	cursor := st.committed
@@ -393,15 +453,15 @@ func (b *Broker) selectFetchMessagesLocked(st *consumerState, p *Partition, hw u
 		}
 		batch, err := p.read(cursor, chunk, 0)
 		if err != nil {
-			return nil, fmt.Errorf("%w: read offset %d: %v", ErrStorageFailure, cursor, err)
+			return nil, time.Time{}, fmt.Errorf("%w: read offset %d: %v", ErrStorageFailure, cursor, err)
 		}
 		if len(batch) == 0 {
-			return nil, fmt.Errorf("%w: no records read at offset %d below high watermark %d", ErrStorageFailure, cursor, hw)
+			return nil, time.Time{}, fmt.Errorf("%w: no records read at offset %d below high watermark %d", ErrStorageFailure, cursor, hw)
 		}
 		for i, m := range batch {
 			want := cursor + uint64(i)
 			if m.Offset != want {
-				return nil, fmt.Errorf("%w: non-contiguous record offset %d at cursor %d", ErrStorageFailure, m.Offset, cursor)
+				return nil, time.Time{}, fmt.Errorf("%w: non-contiguous record offset %d at cursor %d", ErrStorageFailure, m.Offset, cursor)
 			}
 			if _, ok := st.inflight[m.Offset]; ok {
 				continue
@@ -411,17 +471,17 @@ func (b *Broker) selectFetchMessagesLocked(st *consumerState, p *Partition, hw u
 			}
 			size := messageFootprint(m)
 			if len(out) > 0 && maxBytes > 0 && totalBytes+size > maxBytes {
-				return out, nil
+				return out, time.Time{}, nil
 			}
 			out = append(out, m)
 			totalBytes += size
 			if len(out) >= capacity {
-				return out, nil
+				return out, time.Time{}, nil
 			}
 		}
 		cursor += uint64(len(batch))
 	}
-	return out, nil
+	return out, time.Time{}, nil
 }
 
 func messageFootprint(m model.Message) int64 {
@@ -535,6 +595,7 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 	st.acked = newAcked
 	for _, off := range removeInflight {
 		delete(st.inflight, off)
+		delete(st.retries, off)
 	}
 	st.committed = newCommitted
 	if mutated {

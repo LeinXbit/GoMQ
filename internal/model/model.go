@@ -23,6 +23,8 @@ const (
 	MaxHeaders = 64
 	// MaxUserHeaders is the maximum number of user-supplied headers on PUBLISH.
 	MaxUserHeaders = 48
+	// MaxNackErrorLen is the maximum byte length of a NACK error message.
+	MaxNackErrorLen = 512
 	// MaxHeaderKeyLen is the maximum byte length of a header key.
 	MaxHeaderKeyLen = 64
 	// ReservedHeaderPrefix is reserved for broker-added headers such as DLQ metadata.
@@ -52,6 +54,10 @@ type Message struct {
 	Topic     string
 	Partition int32
 	Offset    uint64
+	// Attempt is the number of failed NACKs for this delivery (0 for a first
+	// delivery). It is consumer-group delivery metadata and is not persisted
+	// in the partition WAL record.
+	Attempt   uint16
 	Key       []byte
 	Value     []byte
 	Headers   map[string][]byte
