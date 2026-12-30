@@ -88,8 +88,33 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown stops accepting new connections, closes active connections and
-// waits for all connection goroutines to exit or ctx to expire.
+func (s *Server) isShuttingDown() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.shuttingDown
+}
+
+func (s *Server) beginRequest(cn *conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shuttingDown {
+		return false
+	}
+	cn.inflight++
+	return true
+}
+
+func (s *Server) endRequest(cn *conn) {
+	s.mu.Lock()
+	if cn.inflight > 0 {
+		cn.inflight--
+	}
+	s.mu.Unlock()
+}
+
+// Shutdown stops accepting new connections, interrupts long-poll FETCHes,
+// drains already accepted request handlers, closes idle active connections,
+// and waits for all connection goroutines to exit or ctx to expire.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	if s.shuttingDown {
@@ -100,18 +125,22 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	ln := s.ln
 	s.ln = nil
 	if s.cancel != nil {
+		// Cancels the server long-poll context; accepted PUBLISH/ACK/NACK
+		// handlers use per-connection contexts and continue draining.
 		s.cancel()
 	}
-	conns := make([]*conn, 0, len(s.conns))
+	closeNow := make([]*conn, 0, len(s.conns))
 	for cn := range s.conns {
-		conns = append(conns, cn)
+		if cn.inflight == 0 {
+			closeNow = append(closeNow, cn)
+		}
 	}
 	s.mu.Unlock()
 
 	if ln != nil {
 		_ = ln.Close()
 	}
-	for _, cn := range conns {
+	for _, cn := range closeNow {
 		cn.close()
 	}
 

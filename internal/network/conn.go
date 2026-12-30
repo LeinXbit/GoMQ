@@ -23,9 +23,13 @@ type conn struct {
 	cancel    context.CancelFunc
 	sessionID uint64
 
-	// clientID and closed are guarded by srv.mu.
+	// clientID, closed and inflight are guarded by srv.mu.
 	clientID string
 	closed   bool
+	// inflight is the number of requests currently being handled for this
+	// connection (0 when idle/blocked reading the next frame). Shutdown uses
+	// it to drain accepted requests before closing the connection.
+	inflight int
 }
 
 type session struct {
@@ -35,7 +39,10 @@ type session struct {
 }
 
 func newConn(s *Server, nc net.Conn) *conn {
-	ctx, cancel := context.WithCancel(s.ctx)
+	// Connection contexts are independent of the server long-poll context:
+	// Shutdown interrupts long-poll FETCH requests explicitly while allowing
+	// already accepted PUBLISH/ACK/NACK handlers to drain before close.
+	ctx, cancel := context.WithCancel(context.Background())
 	return &conn{srv: s, nc: nc, ctx: ctx, cancel: cancel, sessionID: s.nextSession.Add(1)}
 }
 
@@ -59,6 +66,9 @@ func (c *conn) close() {
 func (c *conn) serve() {
 	sess := &session{}
 	for {
+		if c.srv.isShuttingDown() {
+			return
+		}
 		timeout := handshakeTimeout
 		if sess.connected {
 			timeout = c.srv.cfg.Consumer.SessionTimeout.Std()
@@ -71,17 +81,24 @@ func (c *conn) serve() {
 			c.handleReadError(sess, err)
 			return
 		}
+		if !c.srv.beginRequest(c) {
+			return
+		}
 		if frame.Type != protocol.FrameTypeRequest {
 			_ = c.writeFrame(protocol.NewErrorFrame(frame.RequestID, protocol.StatusInvalidFrame, "client frames must be Request"))
+			c.srv.endRequest(c)
 			return
 		}
 
 		resp, closeAfter := c.handleFrame(sess, frame)
+		var writeErr error
 		if resp != nil {
-			if err := c.writeFrame(resp); err != nil {
-				c.srv.log.Debug("connection write failed", "remote", c.nc.RemoteAddr().String(), "error", err)
-				return
-			}
+			writeErr = c.writeFrame(resp)
+		}
+		c.srv.endRequest(c)
+		if writeErr != nil {
+			c.srv.log.Debug("connection write failed", "remote", c.nc.RemoteAddr().String(), "error", writeErr)
+			return
 		}
 		if closeAfter {
 			return
@@ -373,7 +390,14 @@ func (c *conn) handleFetch(f *protocol.Frame, sess *session) (*protocol.Frame, b
 		maxBytes = int64(req.MaxBytes)
 	}
 
-	outcome, err := c.srv.broker.Fetch(c.brokerContext(sess), req.Group, req.Topic, req.Partition, maxCount, maxBytes, wait)
+	// Combine the connection session context with the server long-poll context:
+	// client disconnect cancels c.ctx; server Shutdown cancels s.srv.ctx so a
+	// pending long poll returns promptly without cancelling draining writes.
+	fetchCtx, cancelFetch := context.WithCancel(c.brokerContext(sess))
+	stopShutdownCancel := context.AfterFunc(c.srv.ctx, cancelFetch)
+	outcome, err := c.srv.broker.Fetch(fetchCtx, req.Group, req.Topic, req.Partition, maxCount, maxBytes, wait)
+	stopShutdownCancel()
+	cancelFetch()
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil, true
