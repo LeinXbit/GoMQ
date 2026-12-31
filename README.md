@@ -126,7 +126,7 @@ Key settings:
 | `broker.data_dir` | `./data` | WAL, metadata, and consumer offsets directory |
 | `broker.max_message_size` | `1048576` | Maximum encoded message payload bytes |
 | `storage.sync_policy` | `batch` | `sync` (fsync per append) or `batch` (group commit) |
-| `storage.flush_interval` | `100ms` | Maximum batch group-commit wait |
+| `storage.flush_interval` | `2ms` | Maximum batch group-commit wait |
 | `consumer.visibility_timeout` | `30s` | In-flight delivery visibility lease |
 | `consumer.session_timeout` | `30s` | Idle ownership lease timeout |
 | `retry.max_retries` | `3` | NACK failures before moving to DLQ |

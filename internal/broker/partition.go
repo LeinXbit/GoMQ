@@ -85,6 +85,38 @@ func (p *Partition) append(ctx context.Context, msg *model.Message) (model.Messa
 	}, nil
 }
 
+// appendBatch persists msgs in one storage writer request and broadcasts to
+// long-poll waiters once after the whole batch is durable.
+func (p *Partition) appendBatch(ctx context.Context, msgs []*model.Message) ([]storage.AppendResult, error) {
+	if len(msgs) == 0 {
+		return nil, nil
+	}
+	now := time.Now()
+	recs := make([]storage.Record, len(msgs))
+	for i, msg := range msgs {
+		ts := msg.Timestamp
+		if ts.IsZero() {
+			ts = now
+		}
+		recs[i] = storage.Record{
+			Timestamp: ts.UnixMilli(),
+			MessageID: []byte(msg.ID),
+			Key:       msg.Key,
+			Value:     msg.Value,
+			Headers:   msg.Headers,
+		}
+	}
+	results, err := p.log.AppendBatch(ctx, recs)
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	close(p.notifyCh)
+	p.notifyCh = make(chan struct{})
+	p.mu.Unlock()
+	return results, nil
+}
+
 func (p *Partition) waitChan() <-chan struct{} {
 	p.mu.Lock()
 	defer p.mu.Unlock()

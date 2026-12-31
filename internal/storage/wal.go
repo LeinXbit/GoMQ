@@ -215,7 +215,7 @@ func normalizeLogOptions(opts LogOptions) LogOptions {
 		opts.BatchSize = 100
 	}
 	if opts.FlushInterval <= 0 {
-		opts.FlushInterval = 100 * time.Millisecond
+		opts.FlushInterval = 2 * time.Millisecond
 	}
 	return opts
 }
@@ -396,6 +396,23 @@ func (l *PartitionLog) run() {
 }
 
 func (l *PartitionLog) gatherBatch(batch []*appendRequest) []*appendRequest {
+	// First drain any requests that are already queued so concurrent writers
+	// coalesce without paying an extra wait for each one.
+drain:
+	for len(batch) < l.opts.BatchSize {
+		select {
+		case req, ok := <-l.appendCh:
+			if !ok {
+				return batch
+			}
+			batch = append(batch, req)
+		default:
+			break drain
+		}
+	}
+	if len(batch) >= l.opts.BatchSize {
+		return batch
+	}
 	timer := time.NewTimer(l.opts.FlushInterval)
 	defer func() {
 		if !timer.Stop() {

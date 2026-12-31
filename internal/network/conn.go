@@ -265,14 +265,75 @@ func durationMs(d time.Duration) uint32 {
 	return uint32(ms)
 }
 
+type preparedPublish struct {
+	topic     string
+	partition int32
+	msg       *model.Message
+}
+
 func (c *conn) handlePublish(f *protocol.Frame) *protocol.Frame {
 	req, err := protocol.DecodePublishRequest(f.Body)
 	if err != nil {
 		return protocol.NewResponse(f, errEnvelope(protocol.StatusInvalidRequest, "invalid PUBLISH body: "+err.Error()))
 	}
 	results := make([]protocol.PublishResult, len(req.Records))
+	prepared := make([]*preparedPublish, len(req.Records))
 	for i := range req.Records {
-		results[i] = c.publishOne(&req.Records[i])
+		results[i] = protocol.PublishResult{Status: protocol.StatusInvalidRequest, Partition: -1}
+		p, fail := c.preparePublish(&req.Records[i])
+		if fail != nil {
+			results[i] = *fail
+			continue
+		}
+		prepared[i] = p
+	}
+
+	var abortErr error
+	for i := 0; i < len(req.Records); {
+		p := prepared[i]
+		if p == nil {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(req.Records) && prepared[j] != nil &&
+			prepared[j].topic == p.topic && prepared[j].partition == p.partition {
+			j++
+		}
+		if abortErr != nil {
+			for k := i; k < j; k++ {
+				results[k] = failedPublishResult(statusForError(abortErr))
+			}
+			i = j
+			continue
+		}
+		msgs := make([]*model.Message, 0, j-i)
+		for k := i; k < j; k++ {
+			msgs = append(msgs, prepared[k].msg)
+		}
+		outcomes, err := c.srv.broker.PublishBatch(c.ctx, p.topic, p.partition, msgs)
+		if err == nil && len(outcomes) != len(msgs) {
+			err = fmt.Errorf("%w: publish batch returned %d outcomes for %d messages", broker.ErrStorageFailure, len(outcomes), len(msgs))
+		}
+		if err != nil {
+			abortErr = err
+			status := statusForError(err)
+			for k := i; k < j; k++ {
+				results[k] = failedPublishResult(status)
+			}
+			i = j
+			continue
+		}
+		for k := i; k < j; k++ {
+			out := outcomes[k-i]
+			results[k] = protocol.PublishResult{
+				Status:    protocol.StatusOK,
+				Partition: out.Partition,
+				Offset:    out.Offset,
+				Timestamp: out.Timestamp.UnixMilli(),
+			}
+		}
+		i = j
 	}
 	payload, err := protocol.EncodePublishResponse(protocol.PublishResponse{Results: results})
 	if err != nil {
@@ -281,9 +342,14 @@ func (c *conn) handlePublish(f *protocol.Frame) *protocol.Frame {
 	return protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload})
 }
 
-func (c *conn) publishOne(rec *protocol.PublishRecord) protocol.PublishResult {
-	fail := func(status protocol.Status) protocol.PublishResult {
-		return protocol.PublishResult{Status: status, Partition: -1}
+func failedPublishResult(status protocol.Status) protocol.PublishResult {
+	return protocol.PublishResult{Status: status, Partition: -1}
+}
+
+func (c *conn) preparePublish(rec *protocol.PublishRecord) (*preparedPublish, *protocol.PublishResult) {
+	fail := func(status protocol.Status) (*preparedPublish, *protocol.PublishResult) {
+		res := failedPublishResult(status)
+		return nil, &res
 	}
 
 	if rec.Partition < -1 {
@@ -317,23 +383,17 @@ func (c *conn) publishOne(rec *protocol.PublishRecord) protocol.PublishResult {
 	for _, h := range rec.Headers {
 		headers[h.Key] = h.Value
 	}
-	msg := &model.Message{
-		ID:        string(rec.MessageID),
-		Key:       rec.Key,
-		Value:     rec.Value,
-		Headers:   headers,
-		Timestamp: ts,
-	}
-	outcome, err := c.srv.broker.PublishMessage(c.ctx, rec.Topic, partition, msg)
-	if err != nil {
-		return fail(statusForError(err))
-	}
-	return protocol.PublishResult{
-		Status:    protocol.StatusOK,
-		Partition: outcome.Partition,
-		Offset:    outcome.Offset,
-		Timestamp: outcome.Timestamp.UnixMilli(),
-	}
+	return &preparedPublish{
+		topic:     rec.Topic,
+		partition: partition,
+		msg: &model.Message{
+			ID:        string(rec.MessageID),
+			Key:       rec.Key,
+			Value:     rec.Value,
+			Headers:   headers,
+			Timestamp: ts,
+		},
+	}, nil
 }
 
 func validateUserHeaders(headers []protocol.Header) error {

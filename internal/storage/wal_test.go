@@ -726,6 +726,56 @@ func TestSyncAndBatchGroupCommitPolicies(t *testing.T) {
 	})
 }
 
+func TestAppendBatchWritesAndSyncsOnce(t *testing.T) {
+	opts := testLogOptions(t)
+	opts.SyncPolicy = SyncPolicySync
+	log, err := OpenPartitionLog(opts)
+	if err != nil {
+		t.Fatalf("OpenPartitionLog: %v", err)
+	}
+	defer func() { _ = log.Close(context.Background()) }()
+	origSync := fileSyncHook
+	defer func() { fileSyncHook = origSync }()
+	var logSyncs atomic.Int32
+	fileSyncHook = func(f *os.File) error {
+		if strings.HasSuffix(f.Name(), ".log") {
+			logSyncs.Add(1)
+		}
+		return f.Sync()
+	}
+	recs := []Record{fixedRecord(0), fixedRecord(1), fixedRecord(2)}
+	for i := range recs {
+		recs[i].Timestamp = 0
+	}
+	results, err := log.AppendBatch(context.Background(), recs)
+	if err != nil {
+		t.Fatalf("AppendBatch: %v", err)
+	}
+	if len(results) != len(recs) {
+		t.Fatalf("results = %d, want %d", len(results), len(recs))
+	}
+	for i, res := range results {
+		if res.Offset != uint64(i) || res.Timestamp == 0 {
+			t.Fatalf("result[%d] = %+v, want offset %d and non-zero timestamp", i, res, i)
+		}
+	}
+	if got := logSyncs.Load(); got != 1 {
+		t.Fatalf("log fsync count = %d, want 1 for one AppendBatch", got)
+	}
+	readBack, err := log.Read(0, 10, 0)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(readBack) != len(recs) {
+		t.Fatalf("read back %d records, want %d", len(readBack), len(recs))
+	}
+	for i, rec := range readBack {
+		if rec.Offset != uint64(i) || !bytes.Equal(rec.Value, recs[i].Value) {
+			t.Fatalf("record[%d] = offset %d value %q, want offset %d value %q", i, rec.Offset, rec.Value, i, recs[i].Value)
+		}
+	}
+}
+
 func appendConcurrent(t *testing.T, log *PartitionLog, n int) []AppendResult {
 	t.Helper()
 	start := make(chan struct{})

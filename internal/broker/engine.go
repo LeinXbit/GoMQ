@@ -60,49 +60,76 @@ func (b *Broker) ResolvePartition(topic string, partition int32, key []byte) (in
 // PublishMessage appends a message to an explicit partition through the
 // partition WAL writer (S3). Success is returned only after the record is
 // fsynced according to storage.sync_policy.
-func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int32, msg *model.Message) (out PublishOutcome, err error) {
+func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int32, msg *model.Message) (PublishOutcome, error) {
+	outcomes, err := b.PublishBatch(ctx, topic, partition, []*model.Message{msg})
+	if err != nil {
+		return PublishOutcome{}, err
+	}
+	if len(outcomes) != 1 {
+		return PublishOutcome{}, fmt.Errorf("%w: unexpected publish outcome count %d", ErrStorageFailure, len(outcomes))
+	}
+	return outcomes[0], nil
+}
+
+// PublishBatch appends msgs to one explicit partition in a single storage
+// writer request, assigning contiguous offsets in input order. In sync mode
+// the batch is fsynced once before success is returned; in batch mode it is
+// one group-commit request rather than one request per record.
+func (b *Broker) PublishBatch(ctx context.Context, topic string, partition int32, msgs []*model.Message) (outcomes []PublishOutcome, err error) {
 	start := time.Now()
 	metricTopic := topic
 	if model.ValidateTopicName(topic) != nil {
 		metricTopic = "_invalid"
 	}
 	defer func() {
-		b.metrics.RecordPublish(metricTopic, partition, time.Since(start), err)
+		for range msgs {
+			b.metrics.RecordPublish(metricTopic, partition, time.Since(start), err)
+		}
 	}()
-
+	if len(msgs) == 0 {
+		return nil, nil
+	}
 	if err := ctx.Err(); err != nil {
-		return PublishOutcome{}, err
+		return nil, err
 	}
 	if err := model.ValidateTopicName(topic); err != nil {
-		return PublishOutcome{}, err
+		return nil, err
 	}
 	b.mu.RLock()
 	if b.state != StateRunning {
+		state := b.state
 		b.mu.RUnlock()
-		return PublishOutcome{}, fmt.Errorf("%w (state=%s)", ErrBrokerNotRunning, b.state)
+		return nil, fmt.Errorf("%w (state=%s)", ErrBrokerNotRunning, state)
 	}
 	t, ok := b.topics[topic]
 	if !ok {
 		b.mu.RUnlock()
-		return PublishOutcome{}, fmt.Errorf("%w: %q", ErrTopicNotFound, topic)
+		return nil, fmt.Errorf("%w: %q", ErrTopicNotFound, topic)
 	}
 	p, ok := t.Partition(partition)
-	if !ok {
-		b.mu.RUnlock()
-		return PublishOutcome{}, fmt.Errorf("%w: partition %d", ErrInvalidPartition, partition)
-	}
 	b.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: partition %d", ErrInvalidPartition, partition)
+	}
 
-	stored, err := p.append(ctx, msg)
+	stored, err := p.appendBatch(ctx, msgs)
 	if err != nil {
 		if errors.Is(err, storage.ErrRecordTooLarge) {
-			return PublishOutcome{}, fmt.Errorf("%w: %v", ErrMessageTooLarge, err)
+			return nil, fmt.Errorf("%w: %v", ErrMessageTooLarge, err)
 		}
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return PublishOutcome{}, err
+			return nil, err
 		}
-		return PublishOutcome{}, fmt.Errorf("%w: %v", ErrStorageFailure, err)
+		return nil, fmt.Errorf("%w: %v", ErrStorageFailure, err)
 	}
 	b.metrics.SetStorageBytes(topic, partition, p.log.TotalSize())
-	return PublishOutcome{Partition: stored.Partition, Offset: stored.Offset, Timestamp: stored.Timestamp}, nil
+	outcomes = make([]PublishOutcome, len(stored))
+	for i, res := range stored {
+		outcomes[i] = PublishOutcome{
+			Partition: p.ID,
+			Offset:    res.Offset,
+			Timestamp: time.UnixMilli(res.Timestamp).UTC(),
+		}
+	}
+	return outcomes, nil
 }

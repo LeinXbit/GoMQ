@@ -13,7 +13,7 @@ broker:
 storage:
   segment_size: 67108864
   index_interval: 4096
-  flush_interval: 100ms
+  flush_interval: 2ms
   sync_policy: batch
 
 producer:

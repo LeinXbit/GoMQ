@@ -88,7 +88,7 @@ func Defaults() Config {
 		Storage: StorageConfig{
 			SegmentSize:   67108864,
 			IndexInterval: 4096,
-			FlushInterval: Duration(100 * time.Millisecond),
+			FlushInterval: Duration(2 * time.Millisecond),
 			SyncPolicy:    "batch",
 		},
 		Producer: ProducerConfig{
