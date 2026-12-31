@@ -24,14 +24,15 @@ type Broker struct {
 	state  State
 	topics map[string]*Topic
 
-	// consumerMu guards the S5 consumer-group state: committed offsets,
-	// out-of-order ACK sets, in-flight visibility deadlines and partition
-	// ownership leases. All state is in memory except CommittedOffset, which is
-	// persisted in offsetsLog.
-	consumerMu     sync.Mutex
-	consumers      map[consumerKey]*consumerState
-	consumerNotify chan struct{}
-	offsetsLog     *storage.OffsetsLog
+	// consumerMu guards the consumer-state registry (consumers map, offsetsLog
+	// pointer). Per-(Group,Topic,Partition) state is protected by that state's
+	// own mu so FETCH/ACK/NACK for different keys do not serialize behind one
+	// global lock or disk I/O.
+	consumerMu       sync.Mutex
+	consumers        map[consumerKey]*consumerState
+	consumerNotifyMu sync.Mutex
+	consumerNotify   chan struct{}
+	offsetsLog       *storage.OffsetsLog
 
 	metrics *observability.Metrics
 }

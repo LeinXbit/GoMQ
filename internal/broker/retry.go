@@ -166,19 +166,19 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 	session := sessionFromContext(ctx)
 	key := consumerKey{group: group, topic: topic, partition: partition}
 
-	b.consumerMu.Lock()
+	st, offsetsLog := b.getConsumerStateAndOffsets(key)
+	st.mu.Lock()
 	now := time.Now()
-	st := b.consumerStateLocked(key)
 	if b.purgeStateLocked(st, now) {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 	if !st.hasOwner || st.ownerSessionID != session.id {
-		b.consumerMu.Unlock()
+		st.mu.Unlock()
 		return NackOutcome{}, fmt.Errorf("%w: group %q topic %q partition %d", ErrNotPartitionOwner, group, topic, partition)
 	}
 	st.ownerLastActive = now
 	if _, inFlight := st.inflight[offset]; !inFlight {
-		b.consumerMu.Unlock()
+		st.mu.Unlock()
 		return NackOutcome{}, fmt.Errorf("%w: offset %d is not in flight", ErrInvalidAckOffset, offset)
 	}
 	maxRetries := b.cfg.Retry.MaxRetries
@@ -191,22 +191,23 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 		backoff := b.retryBackoff(newAttempts)
 		delete(st.inflight, offset)
 		st.retries[offset] = retryEntry{attempts: newAttempts, nextAt: now.Add(backoff)}
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 		b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(p.log.HighWatermark(), st.committed))
-		b.consumerMu.Unlock()
+		committed := st.committed
+		st.mu.Unlock()
 		return NackOutcome{
 			Attempt:         newAttempts,
 			MaxRetries:      uint16(maxRetries),
 			RetryAfterMs:    retryAfterMs(backoff),
 			WillRetry:       true,
 			DeadLettered:    false,
-			CommittedOffset: st.committed,
+			CommittedOffset: committed,
 		}, nil
 	}
-	// DLQ path: release consumerMu before creating/looking up the DLQ topic so
-	// the global lock order Broker -> Group is respected. State is revalidated
-	// after reacquiring consumerMu.
-	b.consumerMu.Unlock()
+	// DLQ path: release the per-key state lock before creating/looking up the
+	// DLQ topic so the global lock order Broker -> Group is respected. State is
+	// revalidated after reacquiring st.mu.
+	st.mu.Unlock()
 
 	dlqTopic, err := b.ensureDLQTopic(topic)
 	if err != nil {
@@ -220,12 +221,11 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 		return NackOutcome{}, fmt.Errorf("%w: dlq topic %q missing partition %d", ErrStorageFailure, dlqTopic.Name, partition)
 	}
 
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	now = time.Now()
-	st = b.consumerStateLocked(key)
 	if b.purgeStateLocked(st, now) {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 	if !st.hasOwner || st.ownerSessionID != session.id {
 		return NackOutcome{}, fmt.Errorf("%w: group %q topic %q partition %d", ErrNotPartitionOwner, group, topic, partition)
@@ -244,7 +244,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 		backoff := b.retryBackoff(newAttempts)
 		delete(st.inflight, offset)
 		st.retries[offset] = retryEntry{attempts: newAttempts, nextAt: now.Add(backoff)}
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 		b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(p.log.HighWatermark(), st.committed))
 		return NackOutcome{
 			Attempt:         newAttempts,
@@ -271,7 +271,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 		delete(newAcked, newCommitted)
 		newCommitted++
 	}
-	if newCommitted > st.committed && b.offsetsLog == nil {
+	if newCommitted > st.committed && offsetsLog == nil {
 		return NackOutcome{}, fmt.Errorf("%w: consumer offsets log is not open", ErrStorageFailure)
 	}
 
@@ -302,7 +302,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 			Offset:    newCommitted,
 			Timestamp: time.Now().UnixMilli(),
 		}
-		if err := b.offsetsLog.Append(ctx, entry); err != nil {
+		if err := offsetsLog.Append(ctx, entry); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return NackOutcome{}, err
 			}
@@ -315,7 +315,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 	st.acked = newAcked
 	st.committed = newCommitted
 	b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(p.log.HighWatermark(), newCommitted))
-	b.broadcastConsumerLocked()
+	b.broadcastConsumer()
 	return NackOutcome{
 		Attempt:         newAttempts,
 		MaxRetries:      uint16(maxRetries),

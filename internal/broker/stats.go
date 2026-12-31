@@ -17,28 +17,34 @@ type RuntimeStats struct {
 // Stats returns live topic/partition/storage/lag totals.
 func (b *Broker) Stats() RuntimeStats {
 	b.mu.RLock()
-	defer b.mu.RUnlock()
-	stats := RuntimeStats{Topics: len(b.topics)}
-	for _, t := range b.topics {
+	topics := make(map[string]*Topic, len(b.topics))
+	for name, t := range b.topics {
+		topics[name] = t
+	}
+	b.mu.RUnlock()
+
+	stats := RuntimeStats{Topics: len(topics)}
+	for _, t := range topics {
 		parts := t.Partitions()
 		stats.Partitions += len(parts)
 		for _, p := range parts {
 			stats.StorageBytes += p.log.TotalSize()
 		}
 	}
-	b.consumerMu.Lock()
-	for key, st := range b.consumers {
-		t, ok := b.topics[key.topic]
+	for _, ref := range b.snapshotConsumerStates() {
+		t, ok := topics[ref.key.topic]
 		if !ok {
 			continue
 		}
-		p, ok := t.Partition(key.partition)
+		p, ok := t.Partition(ref.key.partition)
 		if !ok {
 			continue
 		}
-		stats.ConsumerLag += consumerLag(p.log.HighWatermark(), st.committed)
+		ref.st.mu.Lock()
+		committed := ref.st.committed
+		ref.st.mu.Unlock()
+		stats.ConsumerLag += consumerLag(p.log.HighWatermark(), committed)
 	}
-	b.consumerMu.Unlock()
 	return stats
 }
 
@@ -51,14 +57,18 @@ func (b *Broker) ConsumerGroups() []model.ConsumerGroup {
 		topic string
 	}
 	b.mu.RLock()
-	defer b.mu.RUnlock()
+	topics := make(map[string]*Topic, len(b.topics))
+	for name, t := range b.topics {
+		topics[name] = t
+	}
+	b.mu.RUnlock()
 
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
+	offsetLog := b.offsetsLogSnapshot()
+	states := b.snapshotConsumerStates()
 
 	offsets := make(map[groupTopic]map[int32]uint64)
 	add := func(group, topic string, partition int32, committed uint64) {
-		t, ok := b.topics[topic]
+		t, ok := topics[topic]
 		if !ok {
 			return
 		}
@@ -73,13 +83,16 @@ func (b *Broker) ConsumerGroups() []model.ConsumerGroup {
 		}
 		m[partition] = committed
 	}
-	if b.offsetsLog != nil {
-		for key, committed := range b.offsetsLog.Entries() {
+	if offsetLog != nil {
+		for key, committed := range offsetLog.Entries() {
 			add(key.Group, key.Topic, key.Partition, committed)
 		}
 	}
-	for key, st := range b.consumers {
-		add(key.group, key.topic, key.partition, st.committed)
+	for _, ref := range states {
+		ref.st.mu.Lock()
+		committed := ref.st.committed
+		ref.st.mu.Unlock()
+		add(ref.key.group, ref.key.topic, ref.key.partition, committed)
 	}
 
 	keys := make([]groupTopic, 0, len(offsets))

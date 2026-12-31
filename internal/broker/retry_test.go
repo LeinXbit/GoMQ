@@ -356,11 +356,10 @@ func TestNackValidationOwnershipAndOutOfOrderRetry(t *testing.T) {
 	if committed, err := b.Ack(ctxA, "g", "orders", 0, []uint64{0, 1}); err != nil || committed != 2 {
 		t.Fatalf("Ack offsets 0,1 = %d, %v; want 2", committed, err)
 	}
-	b.consumerMu.Lock()
-	st := b.consumers[consumerKey{group: "g", topic: "orders", partition: 0}]
+	st := lockConsumerStateForTest(t, b, consumerKey{group: "g", topic: "orders", partition: 0})
 	retriesLeft := len(st.retries)
 	inflightLeft := len(st.inflight)
-	b.consumerMu.Unlock()
+	st.mu.Unlock()
 	if retriesLeft != 0 || inflightLeft != 0 {
 		t.Fatalf("state after ack retries=%d inflight=%d, want 0/0", retriesLeft, inflightLeft)
 	}
@@ -405,12 +404,11 @@ func TestNackDLQCreationFailureKeepsStateAndRetries(t *testing.T) {
 	if len(metas) != 1 || metas[0].Name != "orders" {
 		t.Fatalf("persisted topics after rollback = %+v, want only orders", metas)
 	}
-	b.consumerMu.Lock()
-	st := b.consumers[consumerKey{group: "g", topic: "orders", partition: 0}]
+	st := lockConsumerStateForTest(t, b, consumerKey{group: "g", topic: "orders", partition: 0})
 	committed := st.committed
 	_, inFlight := st.inflight[0]
 	retries := len(st.retries)
-	b.consumerMu.Unlock()
+	st.mu.Unlock()
 	if committed != 0 || !inFlight || retries != 0 {
 		t.Fatalf("state mutated after DLQ failure: committed=%d inflight=%v retries=%d", committed, inFlight, retries)
 	}
@@ -474,11 +472,10 @@ func TestNackExistingDLQWriteFailureKeepsState(t *testing.T) {
 	if _, err := b.Nack(ctx, "g2", "orders", 0, 0, "second"); !errors.Is(err, ErrStorageFailure) {
 		t.Fatalf("g2 Nack with closed DLQ log err = %v, want ErrStorageFailure", err)
 	}
-	b.consumerMu.Lock()
-	st := b.consumers[consumerKey{group: "g2", topic: "orders", partition: 0}]
+	st := lockConsumerStateForTest(t, b, consumerKey{group: "g2", topic: "orders", partition: 0})
 	committed := st.committed
 	_, inFlight := st.inflight[0]
-	b.consumerMu.Unlock()
+	st.mu.Unlock()
 	if committed != 0 || !inFlight {
 		t.Fatalf("g2 state mutated after DLQ write failure: committed=%d inflight=%v", committed, inFlight)
 	}
@@ -526,12 +523,11 @@ func TestNackOffsetsFailureAfterDLQAllowsDuplicate(t *testing.T) {
 	if _, err := b.Nack(ctx, "g", "orders", 0, 0, "boom"); !errors.Is(err, ErrStorageFailure) {
 		t.Fatalf("Nack with closed offsets log err = %v, want ErrStorageFailure", err)
 	}
-	b.consumerMu.Lock()
-	st := b.consumers[consumerKey{group: "g", topic: "orders", partition: 0}]
+	st := lockConsumerStateForTest(t, b, consumerKey{group: "g", topic: "orders", partition: 0})
 	committed := st.committed
 	_, inFlight := st.inflight[0]
 	retries := len(st.retries)
-	b.consumerMu.Unlock()
+	st.mu.Unlock()
 	if committed != 0 || !inFlight || retries != 0 {
 		t.Fatalf("state mutated after offsets failure: committed=%d inflight=%v retries=%d", committed, inFlight, retries)
 	}

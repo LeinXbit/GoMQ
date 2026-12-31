@@ -11,7 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func testOffsetEntry(group, topic string, partition int32, offset uint64) OffsetEntry {
@@ -468,6 +471,61 @@ func TestOffsetsLogAppendFailureIsStickyAndTransactional(t *testing.T) {
 			t.Fatalf("recovered offset = %d, want 2", got)
 		}
 	})
+}
+
+func TestOffsetsLogConcurrentAppendsCoalesce(t *testing.T) {
+	log, err := OpenOffsetsLog(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenOffsetsLog: %v", err)
+	}
+	origSync := fileSyncHook
+	defer func() { fileSyncHook = origSync }()
+	var syncs atomic.Int32
+	fileSyncHook = func(f *os.File) error {
+		if strings.HasSuffix(f.Name(), "offsets.log") {
+			syncs.Add(1)
+			time.Sleep(10 * time.Millisecond)
+		}
+		return f.Sync()
+	}
+
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			group := fmt.Sprintf("g%d", i)
+			for off := uint64(1); off <= 3; off++ {
+				if err := log.Append(context.Background(), testOffsetEntry(group, "orders", 0, off)); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent Append: %v", err)
+	}
+	if got := syncs.Load(); got >= workers {
+		t.Fatalf("offsets fsync count = %d, want fewer than %d requests via group commit", got, workers)
+	}
+	for i := 0; i < workers; i++ {
+		group := fmt.Sprintf("g%d", i)
+		if got := log.Lookup(group, "orders", 0); got != 3 {
+			t.Fatalf("Lookup(%s) = %d, want 3", group, got)
+		}
+	}
+	if err := log.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	fileSyncHook = origSync
 }
 
 func TestOffsetsLogReadHelpers(t *testing.T) {

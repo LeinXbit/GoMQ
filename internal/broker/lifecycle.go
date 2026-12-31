@@ -86,7 +86,9 @@ func (b *Broker) Start(ctx context.Context) error {
 	}
 
 	b.topics = topics
+	b.consumerMu.Lock()
 	b.offsetsLog = offsetsLog
+	b.consumerMu.Unlock()
 	b.state = StateRunning
 	for name, t := range topics {
 		for _, p := range t.Partitions() {
@@ -162,8 +164,11 @@ func (b *Broker) Shutdown(ctx context.Context) error {
 			errs = append(errs, fmt.Errorf("topic %q: %w", name, err))
 		}
 	}
-	if b.offsetsLog != nil {
-		if err := b.offsetsLog.Close(); err != nil {
+	b.consumerMu.Lock()
+	offsetsLog := b.offsetsLog
+	b.consumerMu.Unlock()
+	if offsetsLog != nil {
+		if err := offsetsLog.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("consumer offsets: %w", err))
 		}
 	}

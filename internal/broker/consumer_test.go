@@ -597,15 +597,28 @@ func TestConsumerAckStorageFailureKeepsState(t *testing.T) {
 	if _, err := b.Ack(ctx, "g", "orders", 0, []uint64{0}); !errors.Is(err, ErrStorageFailure) {
 		t.Fatalf("Ack with closed offsets log err = %v, want ErrStorageFailure", err)
 	}
-	b.consumerMu.Lock()
-	st := b.consumers[consumerKey{group: "g", topic: "orders", partition: 0}]
+	st := lockConsumerStateForTest(t, b, consumerKey{group: "g", topic: "orders", partition: 0})
 	committed := st.committed
 	_, inFlight0 := st.inflight[0]
 	_, inFlight1 := st.inflight[1]
 	ackedLen := len(st.acked)
-	b.consumerMu.Unlock()
+	st.mu.Unlock()
 	if committed != 0 || !inFlight0 || !inFlight1 || ackedLen != 0 {
 		t.Fatalf("state mutated after storage failure: committed=%d inflight0=%v inflight1=%v acked=%d",
 			committed, inFlight0, inFlight1, ackedLen)
 	}
+}
+
+// lockConsumerStateForTest returns the consumer state with st.mu held; the
+// caller must unlock it.
+func lockConsumerStateForTest(t *testing.T, b *Broker, key consumerKey) *consumerState {
+	t.Helper()
+	b.consumerMu.Lock()
+	st := b.consumers[key]
+	b.consumerMu.Unlock()
+	if st == nil {
+		t.Fatalf("consumer state %+v not found", key)
+	}
+	st.mu.Lock()
+	return st
 }

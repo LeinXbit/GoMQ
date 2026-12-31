@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/model"
@@ -25,7 +26,11 @@ type retryEntry struct {
 // consumerState is the in-memory per-(Group,Topic,Partition) consumer state.
 // Only committed is durable (offsets.log); ownership, in-flight, retry state
 // and out-of-order ACK tracking are rebuilt after restart/disconnect.
+// st.mu serializes operations for this key; consumerMu only guards registry
+// lookups and the offsetsLog pointer.
 type consumerState struct {
+	mu sync.Mutex
+
 	committed uint64
 	acked     map[uint64]struct{}
 	inflight  map[uint64]time.Time
@@ -35,6 +40,11 @@ type consumerState struct {
 	ownerSessionID  uint64
 	ownerClientID   string
 	ownerLastActive time.Time
+}
+
+type consumerStateRef struct {
+	key consumerKey
+	st  *consumerState
 }
 
 // sessionIdentity carries the connection-level Consumer identity through
@@ -80,28 +90,65 @@ func (b *Broker) lookupConsumerPartition(topic string, partition int32) (*Partit
 	return p, nil
 }
 
-func (b *Broker) broadcastConsumerLocked() {
-	close(b.consumerNotify)
-	b.consumerNotify = make(chan struct{})
+func (b *Broker) consumerChangeChan() <-chan struct{} {
+	b.consumerNotifyMu.Lock()
+	defer b.consumerNotifyMu.Unlock()
+	return b.consumerNotify
 }
 
-func (b *Broker) consumerStateLocked(key consumerKey) *consumerState {
-	st, ok := b.consumers[key]
-	if ok {
-		return st
-	}
-	var committed uint64
-	if b.offsetsLog != nil {
-		committed = b.offsetsLog.Lookup(key.group, key.topic, key.partition)
-	}
-	st = &consumerState{
-		committed: committed,
-		acked:     make(map[uint64]struct{}),
-		inflight:  make(map[uint64]time.Time),
-		retries:   make(map[uint64]retryEntry),
-	}
-	b.consumers[key] = st
+func (b *Broker) broadcastConsumer() {
+	b.consumerNotifyMu.Lock()
+	close(b.consumerNotify)
+	b.consumerNotify = make(chan struct{})
+	b.consumerNotifyMu.Unlock()
+}
+
+// getConsumerState returns the per-key state, loading persisted committed
+// offset when created. The returned state still needs st.mu for field access.
+func (b *Broker) getConsumerState(key consumerKey) *consumerState {
+	st, _ := b.getConsumerStateAndOffsets(key)
 	return st
+}
+
+// getConsumerStateAndOffsets atomically snapshots the state and offsetsLog
+// pointer under the registry lock, then releases the registry lock before the
+// caller locks st.mu.
+func (b *Broker) getConsumerStateAndOffsets(key consumerKey) (*consumerState, *storage.OffsetsLog) {
+	b.consumerMu.Lock()
+	defer b.consumerMu.Unlock()
+	st, ok := b.consumers[key]
+	if !ok {
+		var committed uint64
+		if b.offsetsLog != nil {
+			committed = b.offsetsLog.Lookup(key.group, key.topic, key.partition)
+		}
+		st = &consumerState{
+			committed: committed,
+			acked:     make(map[uint64]struct{}),
+			inflight:  make(map[uint64]time.Time),
+			retries:   make(map[uint64]retryEntry),
+		}
+		b.consumers[key] = st
+	}
+	return st, b.offsetsLog
+}
+
+func (b *Broker) offsetsLogSnapshot() *storage.OffsetsLog {
+	b.consumerMu.Lock()
+	defer b.consumerMu.Unlock()
+	return b.offsetsLog
+}
+
+// snapshotConsumerStates returns a point-in-time list of state pointers. The
+// registry lock is released before callers lock individual states.
+func (b *Broker) snapshotConsumerStates() []consumerStateRef {
+	b.consumerMu.Lock()
+	out := make([]consumerStateRef, 0, len(b.consumers))
+	for key, st := range b.consumers {
+		out = append(out, consumerStateRef{key: key, st: st})
+	}
+	b.consumerMu.Unlock()
+	return out
 }
 
 func clearConsumerLeaseLocked(st *consumerState) {
@@ -139,16 +186,18 @@ func (b *Broker) AttachClientSession(clientID string, sessionID uint64) {
 	if clientID == "" {
 		return
 	}
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
 	now := time.Now()
 	changed := false
-	for _, st := range b.consumers {
+	for _, ref := range b.snapshotConsumerStates() {
+		st := ref.st
+		st.mu.Lock()
 		if !st.hasOwner || st.ownerClientID != clientID {
+			st.mu.Unlock()
 			continue
 		}
 		if st.ownerSessionID == sessionID {
 			st.ownerLastActive = now
+			st.mu.Unlock()
 			continue
 		}
 		st.ownerSessionID = sessionID
@@ -156,10 +205,11 @@ func (b *Broker) AttachClientSession(clientID string, sessionID uint64) {
 		st.acked = make(map[uint64]struct{})
 		st.inflight = make(map[uint64]time.Time)
 		st.retries = make(map[uint64]retryEntry)
+		st.mu.Unlock()
 		changed = true
 	}
 	if changed {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 }
 
@@ -168,17 +218,18 @@ func (b *Broker) AttachClientSession(clientID string, sessionID uint64) {
 // those partitions is discarded (messages become redeliverable) while the
 // persisted committed offsets are retained.
 func (b *Broker) ReleaseSession(sessionID uint64) {
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
 	changed := false
-	for _, st := range b.consumers {
+	for _, ref := range b.snapshotConsumerStates() {
+		st := ref.st
+		st.mu.Lock()
 		if st.hasOwner && st.ownerSessionID == sessionID {
 			clearConsumerLeaseLocked(st)
 			changed = true
 		}
+		st.mu.Unlock()
 	}
 	if changed {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 }
 
@@ -197,11 +248,12 @@ func (b *Broker) Heartbeat(ctx context.Context) error {
 	}
 	session := sessionFromContext(ctx)
 	now := time.Now()
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
 	changed := false
-	for _, st := range b.consumers {
+	for _, ref := range b.snapshotConsumerStates() {
+		st := ref.st
+		st.mu.Lock()
 		if !st.hasOwner || st.ownerSessionID != session.id {
+			st.mu.Unlock()
 			continue
 		}
 		if b.purgeStateLocked(st, now) {
@@ -210,9 +262,10 @@ func (b *Broker) Heartbeat(ctx context.Context) error {
 		if st.hasOwner && st.ownerSessionID == session.id {
 			st.ownerLastActive = now
 		}
+		st.mu.Unlock()
 	}
 	if changed {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 	return nil
 }
@@ -331,18 +384,18 @@ func waitForConsumerChange(ctx context.Context, publishCh, consumerCh <-chan str
 }
 
 func (b *Broker) tryFetch(session sessionIdentity, key consumerKey, p *Partition, maxCount int, maxBytes int64) (FetchOutcome, bool, <-chan struct{}, <-chan struct{}, time.Time, error) {
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
+	st := b.getConsumerState(key)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 
 	now := time.Now()
 	publishCh := p.waitChan()
-	consumerCh := b.consumerNotify
-	st := b.consumerStateLocked(key)
+	consumerCh := b.consumerChangeChan()
 	changed := b.purgeStateLocked(st, now)
 	if st.hasOwner {
 		if st.ownerSessionID != session.id {
 			if changed {
-				b.broadcastConsumerLocked()
+				b.broadcastConsumer()
 			}
 			return FetchOutcome{}, false, nil, nil, time.Time{}, fmt.Errorf("%w: group %q topic %q partition %d owned by client %q",
 				ErrPartitionOwnedByOther, key.group, key.topic, key.partition, st.ownerClientID)
@@ -359,7 +412,7 @@ func (b *Broker) tryFetch(session sessionIdentity, key consumerKey, p *Partition
 		changed = true
 	}
 	if changed {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 
 	hw := p.log.HighWatermark()
@@ -391,7 +444,7 @@ func (b *Broker) tryFetch(session sessionIdentity, key consumerKey, p *Partition
 			HighWatermark:   p.log.HighWatermark(),
 			Messages:        messages,
 		}
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 		return out, true, nil, nil, time.Time{}, nil
 	}
 
@@ -535,12 +588,12 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 	session := sessionFromContext(ctx)
 	key := consumerKey{group: group, topic: topic, partition: partition}
 
-	b.consumerMu.Lock()
-	defer b.consumerMu.Unlock()
+	st, offsetsLog := b.getConsumerStateAndOffsets(key)
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	now := time.Now()
-	st := b.consumerStateLocked(key)
 	if b.purgeStateLocked(st, now) {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 	if !st.hasOwner || st.ownerSessionID != session.id {
 		return 0, fmt.Errorf("%w: group %q topic %q partition %d", ErrNotPartitionOwner, group, topic, partition)
@@ -590,7 +643,7 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 	}
 
 	if newCommitted > st.committed {
-		if b.offsetsLog == nil {
+		if offsetsLog == nil {
 			return 0, fmt.Errorf("%w: consumer offsets log is not open", ErrStorageFailure)
 		}
 		entry := storage.OffsetEntry{
@@ -600,7 +653,7 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 			Offset:    newCommitted,
 			Timestamp: now.UnixMilli(),
 		}
-		if err := b.offsetsLog.Append(ctx, entry); err != nil {
+		if err := offsetsLog.Append(ctx, entry); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return 0, err
 			}
@@ -617,7 +670,7 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 	st.committed = newCommitted
 	b.metrics.SetConsumerLag(metricGroup, metricTopic, partition, consumerLag(hw, newCommitted))
 	if mutated {
-		b.broadcastConsumerLocked()
+		b.broadcastConsumer()
 	}
 	return newCommitted, nil
 }

@@ -227,16 +227,35 @@ func ReadOffsetRecord(r io.Reader) (OffsetEntry, int, error) {
 
 // OffsetsLog is the append-only consumer offsets log. Appends fsync before
 // returning; the in-memory latest committed offset map is updated only after
-// the fsync succeeds.
+// the fsync succeeds. A writer goroutine coalesces concurrent appends into one
+// write+fsync (group commit) while preserving per-caller durability semantics.
 type OffsetsLog struct {
 	path string
 
-	mu        sync.Mutex
-	file      *os.File
+	mu        sync.RWMutex
 	entries   map[OffsetKey]uint64
-	closed    bool
-	failedErr error
+	failedErr error // writer goroutine only
+
+	queueMu  sync.RWMutex
+	closing  bool
+	closed   bool
+	file     *os.File // writer goroutine only after Open returns
+	appendCh chan *offsetAppendRequest
+	done     chan struct{}
+	closeErr error
 }
+
+type offsetAppendRequest struct {
+	ctx   context.Context
+	data  []byte
+	entry OffsetEntry
+	resp  chan error
+}
+
+const (
+	offsetsAppendQueueSize = 256
+	maxOffsetsAppendBatch  = 256
+)
 
 // OpenOffsetsLog opens or creates <data_dir>/consumer_offsets/offsets.log,
 // recovers existing records, truncates a legal incomplete tail, and rejects
@@ -315,13 +334,21 @@ func OpenOffsetsLog(dataDir string) (*OffsetsLog, error) {
 		}
 	}
 
-	return &OffsetsLog{path: path, file: file, entries: entries}, nil
+	l := &OffsetsLog{
+		path:     path,
+		file:     file,
+		entries:  entries,
+		appendCh: make(chan *offsetAppendRequest, offsetsAppendQueueSize),
+		done:     make(chan struct{}),
+	}
+	go l.run()
+	return l, nil
 }
 
 // Entries returns a snapshot of the latest committed offset per key.
 func (l *OffsetsLog) Entries() map[OffsetKey]uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	out := make(map[OffsetKey]uint64, len(l.entries))
 	for k, v := range l.entries {
 		out[k] = v
@@ -331,25 +358,34 @@ func (l *OffsetsLog) Entries() map[OffsetKey]uint64 {
 
 // Lookup returns the latest committed offset for a group/topic/partition, or 0.
 func (l *OffsetsLog) Lookup(group, topic string, partition int32) uint64 {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	return l.entries[OffsetKey{Group: group, Topic: topic, Partition: partition}]
 }
 
-func (l *OffsetsLog) failLocked(cause error) error {
+func (l *OffsetsLog) fail(cause error) error {
 	l.failedErr = cause
 	return fmt.Errorf("%w: %w", ErrStorageFailed, cause)
 }
 
-func (l *OffsetsLog) rollbackLocked(size int64) {
+func (l *OffsetsLog) rollback(size int64) {
 	_ = l.file.Truncate(size)
 	_ = fileSyncHook(l.file)
+}
+
+func respondAppendBatch(batch []*offsetAppendRequest, err error) {
+	for _, req := range batch {
+		req.resp <- err
+	}
 }
 
 // Append persists one committed offset record and fsyncs before returning.
 // Write/fsync failures leave the in-memory committed map unchanged, attempt
 // to roll the file back, and make subsequent appends fail sticky.
 func (l *OffsetsLog) Append(ctx context.Context, entry OffsetEntry) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -360,46 +396,129 @@ func (l *OffsetsLog) Append(ctx context.Context, entry OffsetEntry) error {
 	if err != nil {
 		return err
 	}
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
+	req := &offsetAppendRequest{
+		ctx:   ctx,
+		data:  data,
+		entry: entry,
+		resp:  make(chan error, 1),
+	}
+	l.queueMu.RLock()
+	if l.closing {
+		l.queueMu.RUnlock()
 		return ErrClosed
 	}
+	select {
+	case l.appendCh <- req:
+		l.queueMu.RUnlock()
+	case <-ctx.Done():
+		l.queueMu.RUnlock()
+		return ctx.Err()
+	}
+	select {
+	case err := <-req.resp:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *OffsetsLog) run() {
+	defer close(l.done)
+	for first := range l.appendCh {
+		batch := []*offsetAppendRequest{first}
+	drain:
+		for len(batch) < maxOffsetsAppendBatch {
+			select {
+			case req, ok := <-l.appendCh:
+				if !ok {
+					break drain
+				}
+				batch = append(batch, req)
+			default:
+				break drain
+			}
+		}
+		l.processAppendBatch(batch)
+	}
+	if l.file != nil {
+		l.closeErr = l.file.Close()
+	}
+}
+
+func (l *OffsetsLog) processAppendBatch(batch []*offsetAppendRequest) {
+	active := make([]*offsetAppendRequest, 0, len(batch))
+	for _, req := range batch {
+		if err := req.ctx.Err(); err != nil {
+			req.resp <- err
+			continue
+		}
+		active = append(active, req)
+	}
+	if len(active) == 0 {
+		return
+	}
 	if l.failedErr != nil {
-		return fmt.Errorf("%w: %v", ErrStorageFailed, l.failedErr)
+		respondAppendBatch(active, fmt.Errorf("%w: %v", ErrStorageFailed, l.failedErr))
+		return
+	}
+	total := 0
+	for _, req := range active {
+		total += len(req.data)
+	}
+	buf := make([]byte, 0, total)
+	for _, req := range active {
+		buf = append(buf, req.data...)
 	}
 	stat, err := l.file.Stat()
 	if err != nil {
-		return l.failLocked(fmt.Errorf("stat offsets log: %w", err))
+		respondAppendBatch(active, l.fail(fmt.Errorf("stat offsets log: %w", err)))
+		return
 	}
 	startSize := stat.Size()
 	if _, err := l.file.Seek(startSize, io.SeekStart); err != nil {
-		return l.failLocked(fmt.Errorf("seek offsets log: %w", err))
+		respondAppendBatch(active, l.fail(fmt.Errorf("seek offsets log: %w", err)))
+		return
 	}
-	n, err := fileWriteHook(l.file, data)
-	if err == nil && n != len(data) {
+	n, err := fileWriteHook(l.file, buf)
+	if err == nil && n != len(buf) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
-		l.rollbackLocked(startSize)
-		return l.failLocked(fmt.Errorf("write offsets record: %w", err))
+		l.rollback(startSize)
+		respondAppendBatch(active, l.fail(fmt.Errorf("write offsets record: %w", err)))
+		return
 	}
 	if err := fileSyncHook(l.file); err != nil {
-		l.rollbackLocked(startSize)
-		return l.failLocked(fmt.Errorf("sync offsets log: %w", err))
+		l.rollback(startSize)
+		respondAppendBatch(active, l.fail(fmt.Errorf("sync offsets log: %w", err)))
+		return
 	}
-	l.entries[OffsetKey{Group: entry.Group, Topic: entry.Topic, Partition: entry.Partition}] = entry.Offset
-	return nil
+	l.mu.Lock()
+	for _, req := range active {
+		l.entries[OffsetKey{Group: req.entry.Group, Topic: req.entry.Topic, Partition: req.entry.Partition}] = req.entry.Offset
+	}
+	l.mu.Unlock()
+	respondAppendBatch(active, nil)
 }
 
 // Close closes the offsets log. It is idempotent.
 func (l *OffsetsLog) Close() error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.queueMu.Lock()
 	if l.closed {
+		l.queueMu.Unlock()
 		return nil
 	}
+	if l.closing {
+		l.queueMu.Unlock()
+		<-l.done
+		return nil
+	}
+	l.closing = true
+	close(l.appendCh)
+	l.queueMu.Unlock()
+	<-l.done
+	l.queueMu.Lock()
 	l.closed = true
-	return l.file.Close()
+	l.queueMu.Unlock()
+	return l.closeErr
 }
