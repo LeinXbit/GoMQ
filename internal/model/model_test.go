@@ -39,6 +39,45 @@ func TestValidateUserTopicNameRejectsInternalPrefix(t *testing.T) {
 	}
 }
 
+func TestDLQTopicName(t *testing.T) {
+	short, err := DLQTopicName("orders")
+	if err != nil || short != "__dlq.orders" {
+		t.Fatalf("DLQTopicName(orders) = %q, %v; want __dlq.orders", short, err)
+	}
+
+	longA := strings.Repeat("a", MaxTopicNameLen-1) + "1"
+	longB := strings.Repeat("a", MaxTopicNameLen-1) + "2"
+	nameA, err := DLQTopicName(longA)
+	if err != nil {
+		t.Fatalf("DLQTopicName(longA): %v", err)
+	}
+	nameB, err := DLQTopicName(longB)
+	if err != nil {
+		t.Fatalf("DLQTopicName(longB): %v", err)
+	}
+	for _, name := range []string{nameA, nameB} {
+		if len(name) > MaxTopicNameLen {
+			t.Errorf("DLQ topic name length = %d, want <= %d", len(name), MaxTopicNameLen)
+		}
+		if err := ValidateTopicName(name); err != nil {
+			t.Errorf("DLQ topic name %q invalid: %v", name, err)
+		}
+		if !strings.HasPrefix(name, DLQPrefix) {
+			t.Errorf("DLQ topic name %q missing prefix %q", name, DLQPrefix)
+		}
+	}
+	if nameA == nameB {
+		t.Fatalf("long source names sharing a prefix produced the same DLQ name %q", nameA)
+	}
+	again, err := DLQTopicName(longA)
+	if err != nil || again != nameA {
+		t.Fatalf("DLQTopicName not deterministic: first=%q second=%q err=%v", nameA, again, err)
+	}
+	if _, err := DLQTopicName("bad topic"); !errors.Is(err, ErrInvalidTopicName) {
+		t.Fatalf("DLQTopicName(invalid) error = %v, want ErrInvalidTopicName", err)
+	}
+}
+
 func TestValidatePartitionCount(t *testing.T) {
 	for _, n := range []int{1, 2, 64} {
 		if err := ValidatePartitionCount(n); err != nil {

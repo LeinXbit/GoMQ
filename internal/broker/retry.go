@@ -78,8 +78,8 @@ func (b *Broker) ensureDLQTopic(source string) (*Topic, error) {
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrTopicNotFound, source)
 	}
-	name := model.DLQPrefix + source
-	if err := model.ValidateTopicName(name); err != nil {
+	name, err := model.DLQTopicName(source)
+	if err != nil {
 		return nil, fmt.Errorf("build dlq topic name: %w", err)
 	}
 	if existing, ok := b.topics[name]; ok {
@@ -95,23 +95,66 @@ func (b *Broker) ensureDLQTopic(source string) (*Topic, error) {
 	return b.topics[name], nil
 }
 
-func buildDLQMessage(original model.Message, group, topic string, partition int32, offset uint64, attempts uint16, errorMessage string, failedAt time.Time) *model.Message {
-	headers := make(map[string][]byte, len(original.Headers)+9)
+func buildDLQMessage(original model.Message, group, topic string, partition int32, offset uint64, attempts uint16, errorMessage string, failedAt time.Time, maxPayload int64) *model.Message {
+	headers := make(map[string][]byte, model.MaxHeaders)
 	for k, v := range original.Headers {
 		if strings.HasPrefix(k, model.ReservedHeaderPrefix) {
 			continue
 		}
+		if len(headers) >= model.MaxHeaders {
+			break
+		}
 		headers[k] = cloneBytes(v)
 	}
-	headers[dlqHeaderOriginalTopic] = []byte(topic)
-	headers[dlqHeaderOriginalPartition] = []byte(strconv.FormatInt(int64(partition), 10))
-	headers[dlqHeaderOriginalOffset] = []byte(strconv.FormatUint(offset, 10))
-	headers[dlqHeaderOriginalTimestamp] = []byte(strconv.FormatInt(original.Timestamp.UnixMilli(), 10))
-	headers[dlqHeaderOriginalMessageID] = []byte(original.ID)
-	headers[dlqHeaderGroup] = []byte(group)
-	headers[dlqHeaderError] = []byte(errorMessage)
-	headers[dlqHeaderAttempts] = []byte(strconv.FormatUint(uint64(attempts), 10))
-	headers[dlqHeaderFailedAt] = []byte(strconv.FormatInt(failedAt.UnixMilli(), 10))
+
+	used := int64(len(original.ID) + len(original.Key) + len(original.Value))
+	for k, v := range headers {
+		used += int64(6 + len(k) + len(v))
+	}
+	addHeader := func(key string, value []byte) bool {
+		if len(headers) >= model.MaxHeaders {
+			return false
+		}
+		cost := int64(6 + len(key) + len(value))
+		if used+cost > maxPayload {
+			return false
+		}
+		headers[key] = value
+		used += cost
+		return true
+	}
+
+	// Add metadata in priority order. Original ID/Key/Value and stored user
+	// headers are preserved first; when the original message leaves little or no
+	// byte/header budget, optional DLQ metadata is omitted rather than failing
+	// the dead-letter append. The error text is truncated to the remaining
+	// budget when only part of it fits.
+	metadata := []struct {
+		key   string
+		value []byte
+	}{
+		{dlqHeaderOriginalTopic, []byte(topic)},
+		{dlqHeaderOriginalPartition, []byte(strconv.FormatInt(int64(partition), 10))},
+		{dlqHeaderOriginalOffset, []byte(strconv.FormatUint(offset, 10))},
+		{dlqHeaderGroup, []byte(group)},
+		{dlqHeaderAttempts, []byte(strconv.FormatUint(uint64(attempts), 10))},
+		{dlqHeaderFailedAt, []byte(strconv.FormatInt(failedAt.UnixMilli(), 10))},
+		{dlqHeaderOriginalTimestamp, []byte(strconv.FormatInt(original.Timestamp.UnixMilli(), 10))},
+	}
+	for _, m := range metadata {
+		addHeader(m.key, m.value)
+	}
+	if len(headers) < model.MaxHeaders {
+		remaining := maxPayload - used - int64(6+len(dlqHeaderError))
+		if remaining >= 0 {
+			val := []byte(errorMessage)
+			if int64(len(val)) > remaining {
+				val = val[:remaining]
+			}
+			addHeader(dlqHeaderError, val)
+		}
+	}
+	addHeader(dlqHeaderOriginalMessageID, []byte(original.ID))
 
 	return &model.Message{
 		ID:        original.ID,
@@ -285,7 +328,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 	original := batch[0]
 
 	failedAt := time.Now().UTC()
-	dlqMessage := buildDLQMessage(original, group, topic, partition, offset, newAttempts, errorMessage, failedAt)
+	dlqMessage := buildDLQMessage(original, group, topic, partition, offset, newAttempts, errorMessage, failedAt, b.cfg.Broker.MaxMessageSize)
 	if _, err := dlqPartition.append(ctx, dlqMessage); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return NackOutcome{}, err

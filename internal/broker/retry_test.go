@@ -488,6 +488,253 @@ func TestNackExistingDLQWriteFailureKeepsState(t *testing.T) {
 	}
 }
 
+func messagePayloadSize(m *model.Message) int64 {
+	size := int64(len(m.ID) + len(m.Key) + len(m.Value))
+	for k, v := range m.Headers {
+		size += int64(6 + len(k) + len(v))
+	}
+	return size
+}
+
+func TestDLQLongTopicNameAndConsume(t *testing.T) {
+	ctx := context.Background()
+	cfg := testConfig(t)
+	cfg.Retry.MaxRetries = 0
+	b := newTestBroker(t, cfg)
+	if err := b.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() { _ = b.Shutdown(ctx) })
+
+	topic := strings.Repeat("a", model.MaxTopicNameLen-1) + "z"
+	if err := b.CreateTopic(ctx, topic, 1); err != nil {
+		t.Fatalf("CreateTopic(long): %v", err)
+	}
+	if _, err := b.PublishMessage(ctx, topic, 0, &model.Message{
+		ID:    "long-topic-msg",
+		Key:   []byte("k"),
+		Value: []byte("bad"),
+	}); err != nil {
+		t.Fatalf("Publish: %v", err)
+	}
+	if res, err := b.Fetch(ctx, "g", topic, 0, 10, 0, 0); err != nil || len(res.Messages) != 1 {
+		t.Fatalf("Fetch = %+v err=%v", res, err)
+	}
+	out, err := b.Nack(ctx, "g", topic, 0, 0, "boom")
+	if err != nil {
+		t.Fatalf("Nack: %v", err)
+	}
+	if !out.DeadLettered || out.CommittedOffset != 1 {
+		t.Fatalf("Nack outcome = %+v, want dead-lettered and committed 1", out)
+	}
+	dlqName, err := model.DLQTopicName(topic)
+	if err != nil {
+		t.Fatalf("DLQTopicName: %v", err)
+	}
+	if len(dlqName) > model.MaxTopicNameLen {
+		t.Fatalf("DLQ topic name length = %d, want <= %d", len(dlqName), model.MaxTopicNameLen)
+	}
+	if dlqName == model.DLQPrefix+topic {
+		t.Fatal("long source topic should use a compact DLQ topic name")
+	}
+	if _, ok := b.Topic(dlqName); !ok {
+		t.Fatalf("DLQ topic %q not registered", dlqName)
+	}
+	audit, err := b.Fetch(ctx, "audit", dlqName, 0, 10, 0, 0)
+	if err != nil || len(audit.Messages) != 1 {
+		t.Fatalf("audit Fetch = %+v err=%v, want one DLQ message", audit, err)
+	}
+	msg := audit.Messages[0]
+	if msg.ID != "long-topic-msg" || string(msg.Key) != "k" || string(msg.Value) != "bad" {
+		t.Fatalf("DLQ payload = id=%q key=%q value=%q", msg.ID, msg.Key, msg.Value)
+	}
+	if got := string(msg.Headers[dlqHeaderOriginalTopic]); got != topic {
+		t.Fatalf("original topic header length = %d, want full %d-byte topic", len(got), len(topic))
+	}
+	if got := string(msg.Headers[dlqHeaderOriginalMessageID]); got != "long-topic-msg" {
+		t.Fatalf("original message id header = %q", got)
+	}
+	if got := string(msg.Headers[dlqHeaderError]); got != "boom" {
+		t.Fatalf("error header = %q, want boom", got)
+	}
+}
+
+func TestDLQMessageBudget(t *testing.T) {
+	const maxMessageSize = 1024
+
+	t.Run("exact max payload preserves original and still dead-letters", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := testConfig(t)
+		cfg.Broker.MaxMessageSize = maxMessageSize
+		cfg.Retry.MaxRetries = 0
+		b := newTestBroker(t, cfg)
+		if err := b.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.Shutdown(ctx) })
+		if err := b.CreateTopic(ctx, "orders", 1); err != nil {
+			t.Fatalf("CreateTopic: %v", err)
+		}
+		id := strings.Repeat("i", 32)
+		key := "key1234567"
+		userVal := "u-123456"
+		valueLen := maxMessageSize - len(id) - len(key) - (6 + len("user") + len(userVal))
+		orig := &model.Message{
+			ID:      id,
+			Key:     []byte(key),
+			Value:   []byte(strings.Repeat("v", valueLen)),
+			Headers: map[string][]byte{"user": []byte(userVal)},
+		}
+		if got := messagePayloadSize(orig); got != maxMessageSize {
+			t.Fatalf("test message payload = %d, want %d", got, maxMessageSize)
+		}
+		if _, err := b.PublishMessage(ctx, "orders", 0, orig); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		if res, err := b.Fetch(ctx, "g", "orders", 0, 10, 0, 0); err != nil || len(res.Messages) != 1 {
+			t.Fatalf("Fetch = %+v err=%v", res, err)
+		}
+		out, err := b.Nack(ctx, "g", "orders", 0, 0, strings.Repeat("e", model.MaxNackErrorLen))
+		if err != nil {
+			t.Fatalf("Nack at max message size: %v", err)
+		}
+		if !out.DeadLettered || out.CommittedOffset != 1 {
+			t.Fatalf("Nack outcome = %+v, want dead-lettered/committed 1", out)
+		}
+		audit, err := b.Fetch(ctx, "audit", "__dlq.orders", 0, 10, 0, 0)
+		if err != nil || len(audit.Messages) != 1 {
+			t.Fatalf("audit Fetch = %+v err=%v", audit, err)
+		}
+		msg := audit.Messages[0]
+		if msg.ID != orig.ID || string(msg.Key) != string(orig.Key) || string(msg.Value) != string(orig.Value) {
+			t.Fatalf("original ID/Key/Value not preserved: id=%q key=%q valueLen=%d", msg.ID, msg.Key, len(msg.Value))
+		}
+		if string(msg.Headers["user"]) != userVal {
+			t.Fatalf("user header = %q, want %q", msg.Headers["user"], userVal)
+		}
+		if got := messagePayloadSize(&msg); got > maxMessageSize {
+			t.Fatalf("DLQ payload = %d, exceeds max %d", got, maxMessageSize)
+		}
+		for k := range msg.Headers {
+			if strings.HasPrefix(k, "gomq-") {
+				t.Errorf("unexpected metadata header %q on full-budget DLQ message", k)
+			}
+		}
+	})
+
+	t.Run("long error message is truncated within budget", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := testConfig(t)
+		cfg.Broker.MaxMessageSize = maxMessageSize
+		cfg.Retry.MaxRetries = 0
+		b := newTestBroker(t, cfg)
+		if err := b.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.Shutdown(ctx) })
+		if err := b.CreateTopic(ctx, "orders", 1); err != nil {
+			t.Fatalf("CreateTopic: %v", err)
+		}
+		id := "trunc-id-1"
+		key := "tk"
+		valueLen := 600 - len(id) - len(key)
+		orig := &model.Message{ID: id, Key: []byte(key), Value: []byte(strings.Repeat("v", valueLen))}
+		if got := messagePayloadSize(orig); got != 600 {
+			t.Fatalf("test message payload = %d, want 600", got)
+		}
+		if _, err := b.PublishMessage(ctx, "orders", 0, orig); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		if res, err := b.Fetch(ctx, "g", "orders", 0, 10, 0, 0); err != nil || len(res.Messages) != 1 {
+			t.Fatalf("Fetch = %+v err=%v", res, err)
+		}
+		longErr := strings.Repeat("e", model.MaxNackErrorLen)
+		out, err := b.Nack(ctx, "g", "orders", 0, 0, longErr)
+		if err != nil || !out.DeadLettered {
+			t.Fatalf("Nack = %+v err=%v, want dead-lettered", out, err)
+		}
+		audit, err := b.Fetch(ctx, "audit", "__dlq.orders", 0, 10, 0, 0)
+		if err != nil || len(audit.Messages) != 1 {
+			t.Fatalf("audit Fetch = %+v err=%v", audit, err)
+		}
+		msg := audit.Messages[0]
+		if msg.ID != id || string(msg.Key) != key || string(msg.Value) != string(orig.Value) {
+			t.Fatalf("original ID/Key/Value not preserved")
+		}
+		errVal, ok := msg.Headers[dlqHeaderError]
+		if !ok {
+			t.Fatal("DLQ message missing error header")
+		}
+		if len(errVal) == 0 || len(errVal) >= len(longErr) {
+			t.Fatalf("error header length = %d, want truncated within (0,%d)", len(errVal), len(longErr))
+		}
+		if !strings.HasPrefix(longErr, string(errVal)) {
+			t.Fatalf("truncated error is not a prefix of original error")
+		}
+		if got := messagePayloadSize(&msg); got > maxMessageSize {
+			t.Fatalf("DLQ payload = %d, exceeds max %d", got, maxMessageSize)
+		}
+	})
+
+	t.Run("64 original headers still dead-letter without extra metadata", func(t *testing.T) {
+		ctx := context.Background()
+		cfg := testConfig(t)
+		cfg.Broker.MaxMessageSize = maxMessageSize
+		cfg.Retry.MaxRetries = 0
+		b := newTestBroker(t, cfg)
+		if err := b.Start(ctx); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		t.Cleanup(func() { _ = b.Shutdown(ctx) })
+		if err := b.CreateTopic(ctx, "orders", 1); err != nil {
+			t.Fatalf("CreateTopic: %v", err)
+		}
+		headers := make(map[string][]byte, model.MaxHeaders)
+		headerCost := 0
+		for i := 0; i < model.MaxHeaders; i++ {
+			k := "h" + strconv.Itoa(i)
+			headers[k] = []byte("v")
+			headerCost += 6 + len(k) + 1
+		}
+		id := "hdr"
+		key := "k"
+		valueLen := maxMessageSize - len(id) - len(key) - headerCost
+		orig := &model.Message{ID: id, Key: []byte(key), Value: []byte(strings.Repeat("x", valueLen)), Headers: headers}
+		if got := messagePayloadSize(orig); got != maxMessageSize {
+			t.Fatalf("test message payload = %d, want %d", got, maxMessageSize)
+		}
+		if _, err := b.PublishMessage(ctx, "orders", 0, orig); err != nil {
+			t.Fatalf("Publish: %v", err)
+		}
+		if res, err := b.Fetch(ctx, "g", "orders", 0, 10, 0, 0); err != nil || len(res.Messages) != 1 {
+			t.Fatalf("Fetch = %+v err=%v", res, err)
+		}
+		out, err := b.Nack(ctx, "g", "orders", 0, 0, "boom")
+		if err != nil || !out.DeadLettered {
+			t.Fatalf("Nack = %+v err=%v, want dead-lettered", out, err)
+		}
+		audit, err := b.Fetch(ctx, "audit", "__dlq.orders", 0, 10, 0, 0)
+		if err != nil || len(audit.Messages) != 1 {
+			t.Fatalf("audit Fetch = %+v err=%v", audit, err)
+		}
+		msg := audit.Messages[0]
+		if len(msg.Headers) != model.MaxHeaders {
+			t.Fatalf("DLQ header count = %d, want %d", len(msg.Headers), model.MaxHeaders)
+		}
+		for k := range msg.Headers {
+			if strings.HasPrefix(k, "gomq-") {
+				t.Errorf("unexpected DLQ metadata header %q when original has %d headers", k, model.MaxHeaders)
+			}
+		}
+		if msg.ID != id || string(msg.Value) != string(orig.Value) {
+			t.Fatalf("original ID/Value not preserved")
+		}
+		if got := messagePayloadSize(&msg); got > maxMessageSize {
+			t.Fatalf("DLQ payload = %d, exceeds max %d", got, maxMessageSize)
+		}
+	})
+}
+
 // TestNackOffsetsFailureAfterDLQAllowsDuplicate simulates the crash window
 // after the DLQ append succeeded but before offsets.log committed the original
 // offset. Retrying NACK after storage recovery produces a duplicate DLQ entry

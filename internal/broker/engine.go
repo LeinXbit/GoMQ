@@ -78,7 +78,7 @@ func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int
 func (b *Broker) PublishBatch(ctx context.Context, topic string, partition int32, msgs []*model.Message) (outcomes []PublishOutcome, err error) {
 	start := time.Now()
 	metricTopic := topic
-	if model.ValidateTopicName(topic) != nil {
+	if model.ValidateUserTopicName(topic) != nil {
 		metricTopic = "_invalid"
 	}
 	defer func() {
@@ -92,7 +92,7 @@ func (b *Broker) PublishBatch(ctx context.Context, topic string, partition int32
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := model.ValidateTopicName(topic); err != nil {
+	if err := model.ValidateUserTopicName(topic); err != nil {
 		return nil, err
 	}
 	b.mu.RLock()

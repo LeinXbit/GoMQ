@@ -3,6 +3,8 @@
 package model
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"regexp"
@@ -106,6 +108,28 @@ func ValidateUserTopicName(name string) error {
 		return fmt.Errorf("%w: prefix %q is reserved for broker-managed topics", ErrInvalidTopicName, InternalTopicPrefix)
 	}
 	return nil
+}
+
+// DLQTopicName returns the broker-managed dead-letter topic name for source.
+// Short source names keep the historical "__dlq.<source>" form. Longer names
+// are truncated and suffixed with a deterministic SHA-256 digest so the result
+// stays within MaxTopicNameLen and remains valid and collision-resistant.
+func DLQTopicName(source string) (string, error) {
+	if err := ValidateTopicName(source); err != nil {
+		return "", err
+	}
+	if len(DLQPrefix)+len(source) <= MaxTopicNameLen {
+		return DLQPrefix + source, nil
+	}
+	sum := sha256.Sum256([]byte(source))
+	digest := hex.EncodeToString(sum[:8])
+	maxBase := MaxTopicNameLen - len(DLQPrefix) - 1 - len(digest)
+	const suffix = "."
+	name := DLQPrefix + source[:maxBase] + suffix + digest
+	if err := ValidateTopicName(name); err != nil {
+		return "", err
+	}
+	return name, nil
 }
 
 // ValidateGroupName validates a consumer group name.

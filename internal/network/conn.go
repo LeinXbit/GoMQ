@@ -355,7 +355,7 @@ func (c *conn) preparePublish(rec *protocol.PublishRecord) (*preparedPublish, *p
 	if rec.Partition < -1 {
 		return fail(protocol.StatusInvalidPartition)
 	}
-	if err := model.ValidateTopicName(rec.Topic); err != nil {
+	if err := model.ValidateUserTopicName(rec.Topic); err != nil {
 		return fail(protocol.StatusInvalidTopic)
 	}
 	if rec.Timestamp < 0 || len(rec.MessageID) > protocol.MaxMessageIDLen || len(rec.Key) > 65535 {
