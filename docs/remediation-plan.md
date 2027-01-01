@@ -41,23 +41,38 @@
 - 既有网络混合 PUBLISH 帧与 100 条批量 PUBLISH 停机排空测试继续覆盖部分成功、顺序与批量语义。
 - 验证门槛：`gofmt -l .` 无输出，`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
 
-## 阶段 2：P1 边界缺陷修复
+## 阶段 2：P1 边界缺陷修复（已完成）
 
-1. DLQ 边界：
-   - 长 Topic 名生成 DLQ 名超过 128 字节时采用可预测的截断/哈希方案，或明确返回可识别错误并保留重试状态；
-   - DLQ 附加元数据导致消息超过 `broker.max_message_size` 时执行预算控制/截断错误信息或返回明确错误，避免临界大小消息无法死信且状态被破坏。
-2. SDK Client：
-   - 分离网络调用与关闭锁，保证阻塞长轮询期间 `Close` 可及时中断；
-   - 超时/取消后标记连接 broken 并重建或关闭底层连接，避免迟到响应造成 request id mismatch；
-   - `PublishBatch` 返回已成功记录的 offsets 与逐条结果，不因部分失败丢弃成功信息。
-3. `gomqctl`：
-   - 默认 ClientID 加入随机后缀，避免并发运行互相 Fencing。
-4. HTTP 与管理接口：
-   - 补齐 `ReadTimeout`/`WriteTimeout`/`IdleTimeout`；
-   - 内部错误不向响应泄露本地路径；统一 JSON 404/405 响应；
-   - 明确并实现内部 `__` Topic 的发布保护策略（保留受控的 DLQ 运维读取能力）。
-5. 进程健壮性：
-   - Prometheus HTTP 服务异常退出通知主进程，触发优雅关闭或以非零状态退出。
+### 2.1 DLQ 边界
+
+- `model.DLQTopicName`：短名称保持 `__dlq.<source>` 兼容；超过 128 字节时生成 `__dlq.<source 前 105 字节>.<SHA-256 前 16 位十六进制>`，长度恒为 128、合法、确定性且抗长公共前缀冲突。
+- `buildDLQMessage` 按 `broker.max_message_size` 做字节与 Header 数量预算：优先保留原 ID/Key/Value 与用户 Header，再按优先级添加 DLQ 元数据；`gomq-dlq-error` 截断到剩余预算，空间不足时省略可选元数据 Header；64 个 Header 满载或消息本身已到上限时仍可成功死信，原消息内容不丢。
+- 保留原有失败语义：DLQ 创建/写入或 `offsets.log` 提交失败时内存状态、In-flight 与提交位点不变，可重试并允许 DLQ 重复。
+
+### 2.2 SDK Client
+
+- 拆分 `pkg/client` 调用锁（`callMu`）与连接状态锁（`stateMu`）；`Close` 不再等待阻塞请求，可立即关闭底层连接并中断长轮询/读写。
+- 超时、取消、传输错误、帧类型/RequestID/Command 不匹配或响应包络解码失败后关闭连接并记录 broken 状态；后续调用返回新增的 `ErrBroken`（显式 `Close` 后返回 `ErrClosed`），避免迟到响应污染下一条请求；协议层正常错误响应（`StatusError` / ERROR frame）不破坏连接。
+- `PublishBatch` 始终按输入顺序返回逐条 `PublishResult`（被拒记录 `Partition=-1`、Offset 0），部分失败时同时返回已成功记录的 Partition/Offset/Timestamp 与错误（单条失败为 `*protocol.StatusError`，多条失败用 `errors.Join` 聚合），调用方仅重试失败记录即可避免重复写入。
+
+### 2.3 `gomqctl`
+
+- `ping` / `publish` / `fetch` 默认 ClientID 改为 `gomqctl-<command>-<pid>-<进程内原子序号>`，并发运行不再因同 ClientID 被 Fencing。
+
+### 2.4 HTTP 与管理接口
+
+- HTTP Server 补齐 `ReadTimeout=10s`、`WriteTimeout=10s`、`IdleTimeout=60s`（保留 `ReadHeaderTimeout=5s`），Prometheus Server 同样配置超时。
+- 未匹配路径返回 JSON `404 NOT_FOUND`；已知路径方法不匹配返回 JSON `405 METHOD_NOT_ALLOWED` 并设置 `Allow`；`POST /api/v1/topics` 未预期内部错误记录服务端日志，响应仅返回 `500 INTERNAL_ERROR` / `internal server error`，不再泄露本地路径。
+- 内部 `__` Topic 发布保护：客户端网络层 `preparePublish` 与 Broker `PublishBatch`/`PublishMessage` 均拒绝向 `__` 前缀 Topic 发布（`INVALID_TOPIC` / `ErrInvalidTopicName`）；FETCH 路径保持允许读取 `__dlq.*` 用于消费与审计。
+
+### 2.5 进程健壮性
+
+- Prometheus HTTP 服务异常退出时将非 `http.ErrServerClosed` 错误写入通知 channel；主进程 `select` 监听信号与 metrics 错误，异常时执行优雅关闭并以非零状态码退出。
+
+### 2.6 回归测试与验证
+
+- 新增/补充测试：长 Topic 名 DLQ 命名与消费、临界 `max_message_size`/64 Header/超长错误截断的 DLQ 预算、内部 Topic 发布拒绝与 DLQ FETCH 可用性、Client `Close` 中断阻塞调用、超时/取消后 broken 状态、`PublishBatch` 部分成功与多错误聚合、`gomqctl` 默认 ClientID 唯一性与并发 ping、HTTP JSON 404/405、内部错误脱敏、HTTP Server 超时配置、Prometheus Serve 异常通知。
+- 验证门槛：`gofmt -l .` 无输出，`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
 
 ## 阶段 3：性能优化与可观测性治理
 

@@ -135,7 +135,7 @@ ACK 状态:      ✓   ✓   ✗   ✓   ✓
 
 ### 6.2 DLQ 设计
 
-- DLQ Topic 命名：`__dlq.<原Topic>`，首次需要时自动创建，Partition 数与原 Topic 一致，保持原 Partition ID。
+- DLQ Topic 命名：`__dlq.<原Topic>`；当拼接后超过 128 字节 Topic 名上限时使用确定性紧凑形式 `__dlq.<原Topic 前 105 字节>.<SHA-256(原Topic) 前 16 位十六进制>`（总长 128 字节，保留长公共前缀的区分能力）。首次需要时自动创建，Partition 数与原 Topic 一致，保持原 Partition ID。
 - DLQ 记录：Key、Value、MessageID 复制原消息；Timestamp 为写入 DLQ 的时间；Headers = 原消息用户 Header（不含 `gomq-` 前缀） + 以下 Broker 保留 Header：
 
 | Header Key | Value（UTF-8） |
@@ -146,11 +146,13 @@ ACK 状态:      ✓   ✓   ✗   ✓   ✓
 | `gomq-dlq-original-timestamp` | 原消息时间戳（Unix 毫秒，十进制） |
 | `gomq-dlq-original-message-id` | 原 MessageID（可为空） |
 | `gomq-dlq-group` | Consumer Group 名 |
-| `gomq-dlq-error` | NACK 上报的错误信息（最长 512 字节） |
+| `gomq-dlq-error` | NACK 上报的错误信息（最长 512 字节；预算不足时截断为剩余字节） |
 | `gomq-dlq-attempts` | 累计失败次数（十进制） |
 | `gomq-dlq-failed-at` | 转入 DLQ 的时间（Unix 毫秒，十进制） |
 
-- 保留前缀 `gomq-`：用户发布的 Header Key 不允许以 `gomq-` 开头（返回 `INVALID_REQUEST`），用户 Header 最多 48 个，确保追加 9 个 DLQ 元数据后不超过 64 个上限。
+- 保留前缀 `gomq-`：用户发布的 Header Key 不允许以 `gomq-` 开头（返回 `INVALID_REQUEST`），用户 Header 最多 48 个，确保追加 DLQ 元数据后不超过 64 个上限。
+- 消息大小预算：DLQ 记录的 `MessageID + Key + Value + Headers 编码长度` 不得超过 `broker.max_message_size`。构造时优先保留原 ID/Key/Value 及用户 Header；剩余预算按 `original-topic`、`original-partition`、`original-offset`、`group`、`attempts`、`failed-at`、`original-timestamp`、`error`（可截断）、`original-message-id` 顺序添加元数据 Header。空间或 64 个 Header 名额不足时省略可选元数据 Header，而不是让 DLQ 写入失败；原消息本身合法即可完成死信。
+- 客户端 PUBLISH 禁止写入 `__` 开头的内部 Topic（返回 `INVALID_TOPIC`），但允许通过 FETCH 读取 `__dlq.*` 用于消费与审计。
 
 ### 6.3 崩溃窗口（At-least-once 边界）
 

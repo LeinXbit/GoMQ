@@ -30,7 +30,7 @@
 
 - `<topic>` 即 Topic 名；Topic 名只允许 `[A-Za-z0-9_][A-Za-z0-9._-]{0,127}` 且不能为 `.` 或 `..`，从源头避免路径穿越。
 - Partition 目录固定为 `partition-<id>`，`id` 范围 `[0, partitions)`。
-- 内部保留前缀 `__`（如 `__dlq.`）由 Broker 自动创建；用户通过管理接口创建以 `__` 开头的 Topic 返回 `INVALID_TOPIC`。
+- 内部保留前缀 `__`（如 `__dlq.`）由 Broker 自动创建；用户通过管理接口创建以 `__` 开头的 Topic 返回 `INVALID_TOPIC`，客户端 PUBLISH 向内部 Topic 发布同样返回 `INVALID_TOPIC`（FETCH 仍允许读取 DLQ）。超长源 Topic 的 DLQ 目录使用截断+SHA-256 后缀的紧凑 Topic 名（规则见 `message-lifecycle.md` 第 6.2 节）。
 - 文件权限：目录 `0755`，文件 `0644`（部署环境可按需收紧）。
 - 所有元数据写入均采用“同目录临时文件 → `fsync` → `rename` → `fsync` 目录”的原子替换流程（Windows 不支持目录句柄 `fsync` 时跳过目录同步，仍执行原子 `rename`）。
 - v1.0 不自动删除/压缩 Segment；磁盘写满时发布失败并返回 `STORAGE_ERROR`，绝不静默丢弃消息。运维清理方式在文档中说明，自动保留策略后置。

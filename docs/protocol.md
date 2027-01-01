@@ -90,7 +90,7 @@ GoMQ 采用**双平面**通信：
 | 5 | UNKNOWN_COMMAND | 未知命令码 |
 | 6 | NOT_CONNECTED | 尚未 CONNECT |
 | 7 | ALREADY_CONNECTED | 重复 CONNECT |
-| 8 | INVALID_TOPIC | Topic 名或 Partition 数非法 |
+| 8 | INVALID_TOPIC | Topic 名或 Partition 数非法（含客户端向内部 `__` Topic 发布） |
 | 9 | TOPIC_NOT_FOUND | Topic 不存在 |
 | 10 | TOPIC_ALREADY_EXISTS | Topic 已存在（管理接口使用） |
 | 11 | INVALID_PARTITION | Partition 超出范围 |
@@ -175,6 +175,8 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 | Timestamp | i64 | 客户端时间（Unix 毫秒）；`0` 表示由 Broker 使用接收时间 |
 
 单条消息大小限制：`MessageID + Key + Value + Headers 编码后字节数 <= broker.max_message_size`，超出则该条返回 `MESSAGE_TOO_LARGE`。
+
+Topic 保护：客户端 PUBLISH 的目标 Topic 不得以内部保留前缀 `__` 开头（例如 `__dlq.*`），违反时该条返回 `INVALID_TOPIC`；DLQ 等内部 Topic 仍允许通过 FETCH 受控读取用于消费与审计。
 
 分区路由规则（`Partition == -1`）：
 
@@ -301,7 +303,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 - 仅 Owner 可 NACK，否则返回 `NOT_PARTITION_OWNER`；ErrorMessage 超过 512 字节返回 `INVALID_REQUEST`；Offset 必须处于当前 In-flight 状态，否则返回 `INVALID_ACK_OFFSET`（重复 NACK 已进入重试或已确认的 Offset 同样非法）。
 - 第 `n` 次失败（`Attempt = n`）：
   - `n <= MaxRetries`：退避 `min(initial_backoff × 2^(n-1), max_backoff)`，`WillRetry = 1`、`DeadLettered = 0`、`RetryAfterMs` 为退避毫秒数（向上取整），暂停该分区新消息拉取，到期后仅重投该 Offset（`Attempt = n`）。
-  - `n > MaxRetries`：将消息写入 `__dlq.<topic>`（同原 Partition ID，附加原 Topic/Partition/Offset/Timestamp/MessageID、Group、错误原因、累计失败次数与 failed-at Header）并按其刷盘策略持久化，然后视原 Offset 为已确认并尝试推进连续水位，`WillRetry = 0`、`DeadLettered = 1`、`RetryAfterMs = 0`。
+  - `n > MaxRetries`：将消息写入 `__dlq.<topic>`（同原 Partition ID，附加原 Topic/Partition/Offset/Timestamp/MessageID、Group、错误原因、累计失败次数与 failed-at Header）并按其刷盘策略持久化，然后视原 Offset 为已确认并尝试推进连续水位，`WillRetry = 0`、`DeadLettered = 1`、`RetryAfterMs = 0`。源 Topic 名过长时 DLQ Topic 名采用 `__dlq.<截断前缀>.<SHA-256 前 16 位十六进制>` 的确定性紧凑形式（总长不超过 128 字节）；DLQ 写入按 `broker.max_message_size` 做预算控制，优先保留原 ID/Key/Value 与用户 Header，空间不足时省略可选元数据 Header 或截断错误信息，不因附加元数据使临界大小消息无法死信。
 - 写入 DLQ 或 `offsets.log` 失败返回 `STORAGE_ERROR` 且不改变内存状态（原 Offset 仍未确认，后续可重投并可能产生重复 DLQ 记录）；允许 DLQ 重复，不允许原消息丢失。详见 [message-lifecycle.md](message-lifecycle.md) 第 6 节。
 
 ### 2.6 HEARTBEAT（0x0006）
@@ -328,11 +330,13 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 
 - 请求/响应 `Content-Type: application/json`。
 - 请求 JSON 中未知字段视为 `400 INVALID_REQUEST`。
-- 错误响应统一格式：
+- 错误响应统一格式（未匹配路径返回 JSON `404 NOT_FOUND`；已知路径方法不匹配返回 JSON `405 METHOD_NOT_ALLOWED` 并带 `Allow` Header；创建 Topic 等接口的未预期内部错误只返回 `500 INTERNAL_ERROR` / `internal server error`，不泄露本地路径等内部细节）：
 
 ```json
 {"error":{"code":"TOPIC_ALREADY_EXISTS","message":"topic \"order.created\" already exists"}}
 ```
+
+- HTTP Server 配置 `ReadHeaderTimeout = 5s`、`ReadTimeout = 10s`、`WriteTimeout = 10s`、`IdleTimeout = 60s`。
 
 | 方法 | 路径 | 说明 | 成功响应 |
 |---|---|---|---|
@@ -344,7 +348,7 @@ NEW ──CONNECT(成功)──▶ CONNECTED ──断开/超时/协议错误─
 | GET | `/api/v1/consumers` | 消费组与提交位点列表（S5 起） | `200 {"groups":[{"name":"order-service","topic":"order.created","offsets":{"0":12}}]}` |
 | GET | `/api/v1/metrics` | 指标 JSON 快照（S8） | `200 {"messages_published_total":0,...}` |
 
-Prometheus 指标独立暴露在 `metrics.port`（默认 `9090`）的 `GET /metrics`，文本格式，仅当 `metrics.enabled = true` 时启动。
+Prometheus 指标独立暴露在 `metrics.port`（默认 `9090`）的 `GET /metrics`，文本格式，仅当 `metrics.enabled = true` 时启动。Prometheus HTTP 服务运行期异常退出会通知主进程，触发优雅关闭并以非零状态码退出。
 
 > **S8 实现说明**：以上端点已全部落地在 `internal/httpapi`，由 `cmd/broker` 在 Broker 进入 Running 后启动，随 Broker 关闭而优雅关闭；`/api/v1/metrics` 返回聚合 JSON 快照，独立 `/metrics` 端口返回 Prometheus 文本格式（含运行时指标与 `gomq_active_connections`、`gomq_active_sessions`、`gomq_storage_bytes`、`gomq_consumer_lag` 等）。
 
