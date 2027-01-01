@@ -74,13 +74,17 @@
 - 新增/补充测试：长 Topic 名 DLQ 命名与消费、临界 `max_message_size`/64 Header/超长错误截断的 DLQ 预算、内部 Topic 发布拒绝与 DLQ FETCH 可用性、Client `Close` 中断阻塞调用、超时/取消后 broken 状态、`PublishBatch` 部分成功与多错误聚合、`gomqctl` 默认 ClientID 唯一性与并发 ping、HTTP JSON 404/405、内部错误脱敏、HTTP Server 超时配置、Prometheus Serve 异常通知。
 - 验证门槛：`gofmt -l .` 无输出，`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过。
 
-## 阶段 3：性能优化与可观测性治理
+## 阶段 3：性能优化与可观测性治理（已完成）
 
-1. 读路径：Segment 读句柄/游标缓存，减少每次 FETCH 的重复 open/index lookup；评估记录解码拷贝优化。
-2. `PartitionLog.TotalSize` 原子计数，避免每次发布在锁下遍历所有 Segment。
-3. `offsets.log` 压缩/快照策略，控制长期运行文件增长，同时保持恢复与回归检测语义。
-4. 指标与内存治理：限制失败路径/消费组标签基数，清理空闲 consumer 状态，处理未使用的 `producer.batch_timeout` 配置（接入或明确移除）。
-5. 重新运行完整 Benchmark 矩阵并与 v1.0.0 结果对比，更新 `docs/benchmark.md` 与 `docs/benchmark-results.json`；完成全量测试、`-race` 和 Docker 冒烟验证。
+1. 读路径：新增 `internal/storage/readcache.go`，每 Partition 缓存最多 8 个只读 Segment `.log`/`.idx` 句柄（引用计数 + 空闲 LRU 淘汰，句柄满载时临时句柄兜底），`Close` 关闭缓存并等待在途引用释放；`Read` 用 `LastOffset` 二分定位起始 Segment 并兼容恢复后的空尾部活跃 Segment，日志读取改用 `io.SectionReader` + 复用 `bufio.Reader`，索引查找在缓存 `.idx` 句柄上 `ReadAt` 二分；`ReadRecord` 复用内部解码并直接返回新建缓冲的字段视图，避免二次拷贝（公开 `DecodeRecord` 保持独立拷贝语义）；`PartitionLog.TotalSize` 改由写路径 `atomic.Int64` 原子计数维护。
+2. `offsets.log` 压缩/快照：`OpenOffsetsLogWithOptions` 支持注入压缩阈值（默认文件 ≥ 4 MiB 且冗余记录 ≥ 1024 条）；writer 在追加响应后按排序的全部最新 Key 生成保留最新 Timestamp 的完整 `OffsetEntry` 快照，写 `offsets.log.compact.tmp` → `fsync` → 原子 rename 覆盖 → 目录同步 → 重新打开；替换前失败保留原日志并退避重试，替换后失败进入粘性失败状态；恢复、同 Key 单调校验、尾部截断与组提交语义保持不变。
+3. 指标与内存治理：`internal/observability` 将越界 Partition 归一为 `_invalid`；Broker 的 topic 标签按校验/存在性归一为 `_invalid`/`_unknown`/真实 Topic，消费组标签在 Broker 内最多保留 256 个不同合法名称，超出后统一为 `_other`；`consumerState` 增加受 `consumerMu` 保护的 `refs` 与原子 `lastUsed`，Fetch/Ack/Nack 全程持有引用；`Start` 启动空闲清理 janitor，`Shutdown` 停止并等待，默认 10 分钟无引用、无有效 owner、purge 后 in-flight/retry/乱序 ACK 均为空才从注册表删除，持久化 committed 下次访问时从 `offsets.log` 重新加载。
+4. 配置治理：移除未接入存储写路径的 `producer.batch_timeout`（默认值、校验、环境变量 `GOMQ_PRODUCER_BATCH_TIMEOUT` 与 `configs/gomq.yaml` 示例项），通过 `ProducerConfig.UnmarshalYAML` 兼容旧 YAML 中的该键并忽略其值，同时继续拒绝未知 Producer 字段。
+5. 回归与验证：
+   - 新增测试覆盖读缓存并发/关闭清理、`TotalSize`、恢复后空尾部 Segment 读取、offsets 压缩/重开/追加、越界 Partition 标签、未知/内部 Topic 与消费组标签基数上限、空闲 consumer 状态清理与 committed 重载、活跃引用保护、旧 `producer.batch_timeout` YAML 兼容与未知字段拒绝。
+   - `gofmt -l .` 无输出，`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过（含 `TestKill9RecoveryTwentyRounds` 多轮复验）。
+   - 完整 108 单元 Benchmark 重跑并更新 `docs/benchmark.md` 与 `docs/benchmark-results.json`：相对 v1.0.0 基线，`sync` 单元 msg/s 中位数 893 → 5,737（6.42×，36/36 提升），`batch` 3,317 → 8,720（2.63×，34/36 提升）；`batch` 10 KiB × 并发 100 × batch 50/100 两个单元回退（−29%/−27%），已记录为后续调优目标；未改动的 memory 基线本轮吞吐也低约 43%，提示存在宿主机波动。
+   - Docker 冒烟：当前代码重新构建 `gomq:v1.0.0` 镜像，以 `GOMQ_TCP_PORT=19192`、`GOMQ_HTTP_PORT=18180`、`GOMQ_METRICS_PORT=19190` 启动 Compose；容器以 `uid=10001(gomq)` 运行并达到 `healthy`；HTTP 创建 `smoke.topic`，容器内 `gomqctl publish` 写入后 `docker compose restart`，恢复健康后 `gomqctl fetch` 读回未提交消息；重启后再次发布并确认 `/metrics` 输出 `gomq_messages_published_total` 与 `gomq_storage_bytes`；最后 `docker compose down -v` 清理测试容器与卷。
 
 ## 阶段 4：发布收尾
 

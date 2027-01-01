@@ -215,7 +215,7 @@ Prometheus metrics are served on `metrics.port` at `GET /metrics` when `metrics.
 - `gomq_active_connections`, `gomq_active_sessions`
 - `gomq_storage_bytes{topic,partition}`, `gomq_consumer_lag{group,topic,partition}`
 
-Go runtime and process collectors are also registered. `GET /api/v1/metrics` exposes a small JSON snapshot for quick inspection without a Prometheus server.
+Go runtime and process collectors are also registered. `GET /api/v1/metrics` exposes a small JSON snapshot for quick inspection without a Prometheus server. Metric label cardinality is bounded: invalid names use `_invalid`, valid unknown topics use `_unknown`, out-of-range partition IDs use `_invalid`, and after 256 distinct valid consumer group names additional groups share `_other`. Idle in-memory consumer state (default 10 minutes, no active owner/in-flight/retry state) is evicted while committed offsets remain durable in `offsets.log` and are reloaded on the next access.
 
 Logs use `log/slog` with configurable `text` or `json` format and `debug/info/warn/error` levels.
 

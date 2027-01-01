@@ -6,6 +6,12 @@ All notable changes to GoMQ are documented here. The format follows Keep a Chang
 
 ### Changed
 
+- WAL read path now caches up to 8 read-only segment log/index handles per partition with reference-counted LRU eviction, uses `SectionReader` instead of shared file cursors, binary-searches segments/index entries, and decodes `ReadRecord` payload fields without a second copy.
+- `PartitionLog.TotalSize` is maintained as an atomic write-path counter instead of walking segments under the partition lock.
+- `offsets.log` now automatically compacts to a sorted latest-per-key snapshot after enough superseded records (default 4 MiB and 1024 redundant records), using temp file + `fsync` + atomic rename; recovery and regression-detection semantics are unchanged.
+- Prometheus labels are bounded: invalid names and out-of-range partitions collapse to `_invalid`, unknown valid topics to `_unknown`, and consumer group labels beyond 256 distinct values to `_other`.
+- Idle in-memory consumer state is evicted by a background janitor after 10 minutes without active references or owner/in-flight/retry state; committed offsets stay durable and are reloaded on demand.
+- Removed the unused `producer.batch_timeout` configuration field, environment variable, and sample entry; legacy YAML files containing `producer.batch_timeout` still load and the value is ignored.
 - Default `storage.flush_interval` reduced from `100ms` to `2ms` so single-request `batch`-policy publishes do not pay a fixed 100ms latency.
 - `PartitionLog` batch gathering now drains already-queued append requests before waiting out `flush_interval`.
 - Consumer offset persist log now uses a group-commit writer: concurrent ACKs across groups coalesce into one write and one `fsync` while each caller still waits for its own durable offset.
@@ -17,6 +23,7 @@ All notable changes to GoMQ are documented here. The format follows Keep a Chang
 
 ### Fixed
 
+- Reading with a recovered empty trailing active segment no longer fails with a false "offset not covered by segments" corruption error (segment lookup now uses a monotonic `LastOffset` search and skips empty segments).
 - PUBLISH frames now write contiguous records targeting the same partition in one `Broker.PublishBatch` / storage `AppendBatch` request, returning contiguous offsets and preserving per-record validation results and `STORAGE_ERROR` semantics.
 - Consumer-group state uses per-`(group, topic, partition)` locks instead of holding a global lock across FETCH disk reads, ACK/NACK offset commits, and heartbeat/stat scans, so unrelated groups no longer serialize behind one partition's I/O.
 - DLQ topics for source names longer than 128 bytes now use a deterministic truncated plus SHA-256 suffix name instead of failing topic creation.
