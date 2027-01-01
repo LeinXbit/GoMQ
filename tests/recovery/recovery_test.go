@@ -247,8 +247,14 @@ func publishUntilKilled(
 	return first, errCh, finished
 }
 
-func verifyAllMessages(t *testing.T, addr string, round int, acked map[string]struct{}) {
+func verifyAllMessages(t *testing.T, h *helperProc, round int, acked map[string]struct{}) {
 	t.Helper()
+	addr := h.addr
+	defer func() {
+		if t.Failed() {
+			t.Logf("helper stderr:\n%s", h.stderr.String())
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cl, err := client.Dial(ctx, addr, client.Options{
@@ -385,7 +391,7 @@ func TestKill9RecoveryTwentyRounds(t *testing.T) {
 			snapshot[id] = struct{}{}
 		}
 		ackedMu.Unlock()
-		verifyAllMessages(t, current.addr, round, snapshot)
+		verifyAllMessages(t, current, round, snapshot)
 	}
 
 	if totalConfirmed == 0 {

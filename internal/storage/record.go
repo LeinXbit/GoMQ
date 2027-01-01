@@ -164,8 +164,17 @@ func EncodeRecord(rec Record) ([]byte, error) {
 
 // DecodeRecord decodes one record from the beginning of data and returns the
 // record and the number of bytes consumed. maxMessageSize bounds the payload
-// size headersBytes+MessageIDLen+KeyLen+ValueLen.
+// size headersBytes+MessageIDLen+KeyLen+ValueLen. Returned variable-length
+// fields are independent copies of data.
 func DecodeRecord(data []byte, maxMessageSize int64) (Record, int, error) {
+	return decodeRecord(data, maxMessageSize, true)
+}
+
+// decodeRecord decodes one record. When cloneFields is false, variable fields
+// and header values alias data; ReadRecord uses this to avoid duplicating every
+// payload into a second allocation because its buffer is freshly allocated and
+// owned by the returned record.
+func decodeRecord(data []byte, maxMessageSize int64, cloneFields bool) (Record, int, error) {
 	if maxMessageSize <= 0 {
 		maxMessageSize = AbsoluteMaxMessageSize
 	}
@@ -243,8 +252,13 @@ func DecodeRecord(data []byte, maxMessageSize int64) (Record, int, error) {
 		if _, dup := headers[key]; dup {
 			return Record{}, 0, fmt.Errorf("%w: duplicate header key %q", ErrCorruptRecord, key)
 		}
-		val := make([]byte, int(valLenH))
-		copy(val, rest[used:used+int(valLenH)])
+		var val []byte
+		if cloneFields {
+			val = make([]byte, int(valLenH))
+			copy(val, rest[used:used+int(valLenH)])
+		} else {
+			val = rest[used : used+int(valLenH)]
+		}
 		used += int(valLenH)
 		headers[key] = val
 	}
@@ -253,19 +267,22 @@ func DecodeRecord(data []byte, maxMessageSize int64) (Record, int, error) {
 	if int64(remaining) != wantRemaining {
 		return Record{}, 0, fmt.Errorf("%w: variable field lengths total %d, body leaves %d", ErrCorruptRecord, wantRemaining, remaining)
 	}
-	clone := func(b []byte) []byte {
+	field := func(b []byte) []byte {
 		if len(b) == 0 {
 			return nil
+		}
+		if !cloneFields {
+			return b
 		}
 		out := make([]byte, len(b))
 		copy(out, b)
 		return out
 	}
-	messageID := clone(rest[used : used+int(msgIDLen)])
+	messageID := field(rest[used : used+int(msgIDLen)])
 	used += int(msgIDLen)
-	key := clone(rest[used : used+int(keyLen)])
+	key := field(rest[used : used+int(keyLen)])
 	used += int(keyLen)
-	value := clone(rest[used : used+int(valLen)])
+	value := field(rest[used : used+int(valLen)])
 
 	return Record{
 		Offset:    offset,
@@ -334,7 +351,7 @@ func ReadRecord(r io.Reader, maxMessageSize int64) (Record, int, error) {
 		}
 		return Record{}, 0, err
 	}
-	rec, consumed, err := DecodeRecord(buf, maxMessageSize)
+	rec, consumed, err := decodeRecord(buf, maxMessageSize, false)
 	if err != nil {
 		return Record{}, 0, err
 	}

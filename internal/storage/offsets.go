@@ -10,11 +10,36 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/model"
 )
+
+const (
+	defaultOffsetsCompactionMinBytes = int64(4 << 20) // 4 MiB append log before rewrite is considered
+	defaultOffsetsCompactionMinWaste = int64(1024)    // require at least this many superseded records
+)
+
+// OffsetsLogOptions tunes automatic offsets.log snapshot compaction. Zero
+// values select defaults; negative values disable compaction.
+type OffsetsLogOptions struct {
+	CompactionMinBytes        int64
+	CompactionMinWasteRecords int64
+}
+
+func (o OffsetsLogOptions) normalized() (minBytes, minWaste int64) {
+	minBytes = o.CompactionMinBytes
+	if minBytes == 0 {
+		minBytes = defaultOffsetsCompactionMinBytes
+	}
+	minWaste = o.CompactionMinWasteRecords
+	if minWaste == 0 {
+		minWaste = defaultOffsetsCompactionMinWaste
+	}
+	return minBytes, minWaste
+}
 
 // Consumer offsets log v1 format constants (docs/storage.md section 8).
 const (
@@ -229,12 +254,22 @@ func ReadOffsetRecord(r io.Reader) (OffsetEntry, int, error) {
 // returning; the in-memory latest committed offset map is updated only after
 // the fsync succeeds. A writer goroutine coalesces concurrent appends into one
 // write+fsync (group commit) while preserving per-caller durability semantics.
+// When the log accumulates significant superseded records it is atomically
+// rewritten as a compact snapshot of the latest offset per key.
 type OffsetsLog struct {
 	path string
 
 	mu        sync.RWMutex
 	entries   map[OffsetKey]uint64
 	failedErr error // writer goroutine only
+
+	// Writer-goroutine-only compaction state.
+	timestamps      map[OffsetKey]int64
+	recordCount     int64
+	fileSize        int64
+	nextCompactAt   int64
+	compactMinBytes int64
+	compactMinWaste int64
 
 	queueMu  sync.RWMutex
 	closing  bool
@@ -261,6 +296,11 @@ const (
 // recovers existing records, truncates a legal incomplete tail, and rejects
 // corruption or committed-offset regression.
 func OpenOffsetsLog(dataDir string) (*OffsetsLog, error) {
+	return OpenOffsetsLogWithOptions(dataDir, OffsetsLogOptions{})
+}
+
+// OpenOffsetsLogWithOptions is OpenOffsetsLog with explicit compaction tuning.
+func OpenOffsetsLogWithOptions(dataDir string, opts OffsetsLogOptions) (*OffsetsLog, error) {
 	dir := filepath.Join(dataDir, "consumer_offsets")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("%w: create directory %q: %w", ErrOffsetsLogOpen, dir, err)
@@ -285,6 +325,8 @@ func OpenOffsetsLog(dataDir string) (*OffsetsLog, error) {
 	}
 
 	entries := make(map[OffsetKey]uint64)
+	timestamps := make(map[OffsetKey]int64)
+	recordCount, fileSize := int64(0), int64(0)
 	if stat.Size() > 0 {
 		rf, err := os.Open(path)
 		if err != nil {
@@ -321,6 +363,8 @@ func OpenOffsetsLog(dataDir string) (*OffsetsLog, error) {
 				break
 			}
 			entries[key] = entry.Offset
+			timestamps[key] = entry.Timestamp
+			recordCount++
 			pos += int64(n)
 		}
 		_ = rf.Close()
@@ -332,14 +376,21 @@ func OpenOffsetsLog(dataDir string) (*OffsetsLog, error) {
 			_ = file.Close()
 			return nil, fmt.Errorf("%w: %s scanned %d bytes, file size %d", ErrCorruptStorage, filepath.Base(path), pos, stat.Size())
 		}
+		fileSize = pos
 	}
 
+	minBytes, minWaste := opts.normalized()
 	l := &OffsetsLog{
-		path:     path,
-		file:     file,
-		entries:  entries,
-		appendCh: make(chan *offsetAppendRequest, offsetsAppendQueueSize),
-		done:     make(chan struct{}),
+		path:            path,
+		file:            file,
+		entries:         entries,
+		timestamps:      timestamps,
+		recordCount:     recordCount,
+		fileSize:        fileSize,
+		compactMinBytes: minBytes,
+		compactMinWaste: minWaste,
+		appendCh:        make(chan *offsetAppendRequest, offsetsAppendQueueSize),
+		done:            make(chan struct{}),
 	}
 	go l.run()
 	return l, nil
@@ -495,10 +546,146 @@ func (l *OffsetsLog) processAppendBatch(batch []*offsetAppendRequest) {
 	}
 	l.mu.Lock()
 	for _, req := range active {
-		l.entries[OffsetKey{Group: req.entry.Group, Topic: req.entry.Topic, Partition: req.entry.Partition}] = req.entry.Offset
+		key := OffsetKey{Group: req.entry.Group, Topic: req.entry.Topic, Partition: req.entry.Partition}
+		l.entries[key] = req.entry.Offset
+		l.timestamps[key] = req.entry.Timestamp
 	}
 	l.mu.Unlock()
+	l.recordCount += int64(len(active))
+	l.fileSize += int64(len(buf))
 	respondAppendBatch(active, nil)
+	l.maybeCompact()
+}
+
+// maybeCompact rewrites the append-only log as a latest-per-key snapshot once
+// it has grown past the configured byte threshold and accumulated enough
+// superseded records. Compaction failure after the durable append response is
+// best-effort: the old log remains usable when replacement has not happened.
+func (l *OffsetsLog) maybeCompact() {
+	if l.compactMinBytes < 0 || l.compactMinWaste < 0 {
+		return
+	}
+	if l.fileSize < l.compactMinBytes || l.recordCount < l.nextCompactAt {
+		return
+	}
+	if l.recordCount-int64(len(l.entries)) < l.compactMinWaste {
+		return
+	}
+	if err := l.compact(); err != nil && l.failedErr == nil {
+		// Back off before retrying a best-effort rewrite that did not replace
+		// the log, avoiding repeated temp writes on every append.
+		backoff := l.compactMinWaste
+		if backoff < 1024 {
+			backoff = 1024
+		}
+		l.nextCompactAt = l.recordCount + backoff
+	}
+}
+
+func (l *OffsetsLog) compact() error {
+	l.mu.RLock()
+	entries := make([]OffsetEntry, 0, len(l.entries))
+	for key, offset := range l.entries {
+		entries = append(entries, OffsetEntry{
+			Group:     key.Group,
+			Topic:     key.Topic,
+			Partition: key.Partition,
+			Offset:    offset,
+			Timestamp: l.timestamps[key],
+		})
+	}
+	l.mu.RUnlock()
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].Group != entries[j].Group {
+			return entries[i].Group < entries[j].Group
+		}
+		if entries[i].Topic != entries[j].Topic {
+			return entries[i].Topic < entries[j].Topic
+		}
+		return entries[i].Partition < entries[j].Partition
+	})
+
+	var buf []byte
+	for _, entry := range entries {
+		enc, err := EncodeOffsetRecord(entry)
+		if err != nil {
+			return fmt.Errorf("encode offsets compaction snapshot: %w", err)
+		}
+		buf = append(buf, enc...)
+	}
+
+	tmpPath := l.path + ".compact.tmp"
+	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("create offsets compaction temp: %w", err)
+	}
+	cleanupTmp := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if len(buf) > 0 {
+		n, werr := fileWriteHook(tmp, buf)
+		if werr == nil && n != len(buf) {
+			werr = io.ErrShortWrite
+		}
+		if werr != nil {
+			cleanupTmp()
+			return fmt.Errorf("write offsets compaction snapshot: %w", werr)
+		}
+	}
+	if err := fileSyncHook(tmp); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("sync offsets compaction snapshot: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close offsets compaction snapshot: %w", err)
+	}
+
+	if err := os.Rename(tmpPath, l.path); err != nil {
+		// Windows cannot always replace a file that is still open. Close the
+		// old writer handle and retry; the old file is still intact on disk.
+		old := l.file
+		oldClosed := false
+		if old != nil {
+			if cerr := old.Close(); cerr != nil {
+				_ = os.Remove(tmpPath)
+				return fmt.Errorf("close old offsets log before compaction replace: %w", cerr)
+			}
+			oldClosed = true
+			l.file = nil
+		}
+		if rerr := os.Rename(tmpPath, l.path); rerr != nil {
+			_ = os.Remove(tmpPath)
+			if oldClosed {
+				reopened, oerr := os.OpenFile(l.path, os.O_RDWR, 0o644)
+				if oerr != nil {
+					l.failedErr = fmt.Errorf("reopen offsets log after failed compaction: %w", oerr)
+					return l.failedErr
+				}
+				l.file = reopened
+			}
+			return fmt.Errorf("replace offsets log with compaction snapshot: %w", rerr)
+		}
+	} else if l.file != nil {
+		_ = l.file.Close()
+		l.file = nil
+	}
+
+	if err := syncDir(filepath.Dir(l.path)); err != nil {
+		l.failedErr = fmt.Errorf("sync offsets log directory after compaction: %w", err)
+		return l.failedErr
+	}
+	newFile, err := os.OpenFile(l.path, os.O_RDWR, 0o644)
+	if err != nil {
+		l.failedErr = fmt.Errorf("open compacted offsets log: %w", err)
+		return l.failedErr
+	}
+	l.file = newFile
+	l.recordCount = int64(len(entries))
+	l.fileSize = int64(len(buf))
+	l.nextCompactAt = 0
+	return nil
 }
 
 // Close closes the offsets log. It is idempotent.

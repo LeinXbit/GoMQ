@@ -219,13 +219,13 @@ Broker Ready
 ### 8.2 写入与恢复规则
 
 - 仅当某个 `(Group, Topic, Partition)` 的**连续水位前进**时，才追加一条新记录；记录的是新的 `CommittedOffset`（下一条待确认位置）。
-- 追加后必须 `fsync` 完成，才向 Consumer 返回新的 `CommittedOffset`（v1.0 实现为单条记录追加后立即 `fsync`，不在 ACK 请求之间组提交）；写入或 `fsync` 失败时不更新内存位点、尝试回滚文件到追加前长度，并进入粘性失败状态（后续追加继续失败，协议层映射为 `STORAGE_ERROR`）。
+- 追加由单个 writer goroutine 组提交：并发 ACK 合并为一次写入与一次 `fsync`（每个调用方仍等待自身记录持久化后才返回），随后才更新内存最新位点；写入或 `fsync` 失败时不更新内存位点、尝试回滚文件到追加前长度，并进入粘性失败状态（后续追加继续失败，协议层映射为 `STORAGE_ERROR`）。
 - 仅在消费者会话内存中记录的“乱序已 ACK”不会持久化：崩溃后它们会重新投递（At-least-once 允许重复，不允许丢失）。
 - 恢复：顺序扫描 `offsets.log`，校验 Magic/Version/Length/CRC；同一 `(Group, Topic, Partition)` 以**最后一条**记录为准（禁止 Offset 回退：恢复时若后一条小于前一条视为损坏）。
 - 尾部不完整（最后一条记录字节不足）→ 截断到上一条完整记录末尾；中间损坏或 CRC 错误 → 启动失败。
 - 恢复后的 `CommittedOffset` 必须 `<=` 对应分区高水位（`nextOffset`）；否则视为不一致，启动失败。
 - 引用的 Group/Topic/Partition 不存在时视为损坏，启动失败。
-- v1.0 不对 `offsets.log` 做压缩/重写，后续版本可追加快照记录并重写。
+- **压缩/快照**：writer 在追加成功后检查 `offsets.log` 文件大小与冗余记录数（默认阈值：文件不小于 4 MiB 且至少 1024 条已被后续记录覆盖）。达到阈值时按 `(Group, Topic, Partition)` 排序生成每个 Key 最新位点的完整合法快照（保留该 Key 最新一条记录的 Timestamp），写入同目录 `offsets.log.compact.tmp` 并 `fsync`，随后原子重命名覆盖 `offsets.log`、同步目录并重新打开写句柄；成功响应不会被压缩阻塞，后续请求在压缩完成后继续处理。替换前失败保留原日志并退避重试；替换后目录同步或重新打开失败会使 writer 进入粘性失败状态。无论替换前后崩溃，磁盘上都是合法的旧日志或完整快照，恢复扫描、重复 Key 单调校验与尾部截断规则保持不变。
 
 ## 9. 崩溃一致性不变量
 
@@ -243,6 +243,7 @@ Broker Ready
   - `record.go`：Log Record v1 编解码与 CRC32C，空 Key、最大消息、Header 校验、截断记录区分（`ErrIncompleteRecord`）与损坏识别（`ErrCorruptRecord` / `ErrCRCMismatch`）。
   - `segment.go` / `index.go`：6 位编号 Segment 扫描与连续性校验、稀疏索引格式（`GMQI`）、打开时索引校验（头部、单调性、位置范围、位置处记录 Offset 一致性）与缺失/损坏/不一致时的原子重建、查找时容忍索引尾部不完整。
   - `wal.go`：每 Partition 独立写 Actor（Channel 接收请求）、`sync` 每请求刷盘与 `batch` 组提交（达到 `producer.batch_size` 或等待 `storage.flush_interval` 后统一刷盘一次）、Segment 滚动、严格读路径（稀疏索引定位起始 Segment/位置后顺序扫描并校验 CRC 与 Offset 连续）、粘性写失败语义、`Close` 排空已接收请求并同步/关闭文件。
+  - 读路径优化（`wal.go` / `readcache.go` / `record.go` / `segment.go`）：每 Partition 缓存最多 8 个只读 Segment `.log`/`.idx` 句柄（引用计数 + 空闲 LRU 淘汰；所有句柄占用时使用临时句柄），读日志通过 `io.SectionReader` + 复用缓冲读取而不共享文件游标；起始 Segment 使用 `LastOffset` 二分定位并兼容恢复后的空尾部活跃 Segment；`ReadRecord` 直接返回其新建缓冲的字段视图避免解码二次拷贝（公开 `DecodeRecord` 仍返回独立拷贝）；`TotalSize` 由写路径原子计数维护。
   - S3 启动打开既有分区时扫描并校验全部记录与索引（clean open）。
 - S4 已实现（`internal/storage` / `internal/broker` / `tests/recovery`）：
   - `record.go` / `segment.go`：最后 Segment 合法不完整尾部（含截断正文/CRC 与合法字段的部分前缀）检测、截断到最后完整记录边界并 `fsync`；前缀已出现字段损坏、`Length` 越界、完整记录 CRC 错误、中间损坏、非最后 Segment 不完整、Segment 缺号均 fail fast，并报告段文件名与字节位置。

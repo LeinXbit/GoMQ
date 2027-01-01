@@ -9,7 +9,9 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -97,11 +99,19 @@ type PartitionLog struct {
 	segments   []SegmentInfo
 	nextOffset uint64
 	highWater  uint64
+	totalSize  atomic.Int64
+
+	// Read-handle cache for segment .log/.idx files; see readcache.go.
+	readMu      sync.Mutex
+	readHandles map[uint64]*readHandle
+	readClock   uint64
+	readClosed  bool
 
 	// Writer-goroutine-only state.
 	writerSegments []SegmentInfo
 	active         *activeSegment
 	writerNext     uint64
+	writerTotal    int64
 	lastSegmentID  uint64
 	failedErr      error
 }
@@ -174,6 +184,10 @@ func OpenPartitionLog(opts LogOptions) (_ *PartitionLog, err error) {
 		}
 	}
 
+	var initialTotal int64
+	for _, seg := range segments {
+		initialTotal += seg.Size
+	}
 	l := &PartitionLog{
 		opts:           opts,
 		dir:            opts.Dir,
@@ -184,7 +198,10 @@ func OpenPartitionLog(opts LogOptions) (_ *PartitionLog, err error) {
 		highWater:      nextOffset,
 		writerSegments: append([]SegmentInfo(nil), segments...),
 		writerNext:     nextOffset,
+		writerTotal:    initialTotal,
+		readHandles:    make(map[uint64]*readHandle),
 	}
+	l.totalSize.Store(initialTotal)
 	if len(segments) > 0 {
 		last := segments[len(segments)-1]
 		l.lastSegmentID = last.ID
@@ -254,15 +271,11 @@ func (l *PartitionLog) HighWatermark() uint64 {
 	return l.highWater
 }
 
-// TotalSize returns the sum of committed segment log sizes in bytes.
+// TotalSize returns the sum of committed segment log sizes in bytes. It is
+// maintained as an atomic counter on the write path and avoids taking the
+// partition lock or walking all segments on every publish.
 func (l *PartitionLog) TotalSize() int64 {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	var total int64
-	for _, seg := range l.segments {
-		total += seg.Size
-	}
-	return total
+	return l.totalSize.Load()
 }
 
 // NextOffset is an alias of HighWatermark in S3 (consumer offsets are S5).
@@ -373,6 +386,7 @@ func (l *PartitionLog) Close(ctx context.Context) error {
 	l.queueMu.Unlock()
 	select {
 	case <-l.done:
+		l.closeReadCache()
 		return l.closeErr
 	case <-ctx.Done():
 		return ctx.Err()
@@ -474,6 +488,7 @@ func (l *PartitionLog) processBatch(batch []*appendRequest) {
 		return
 	}
 
+	var batchBytes int64
 	for _, p := range pending {
 		if l.active != nil && l.active.meta.Size > 0 && l.active.meta.Size+int64(len(p.encoded)) > l.opts.SegmentSize {
 			if err := l.rotateActive(); err != nil {
@@ -494,6 +509,7 @@ func (l *PartitionLog) processBatch(batch []*appendRequest) {
 			l.respondError(batch, failed)
 			return
 		}
+		batchBytes += int64(len(p.encoded))
 		resultsByReq[p.reqIdx] = append(resultsByReq[p.reqIdx], AppendResult{
 			Offset:    p.rec.Offset,
 			Timestamp: p.rec.Timestamp,
@@ -510,11 +526,13 @@ func (l *PartitionLog) processBatch(batch []*appendRequest) {
 		return
 	}
 	l.writerNext = next
+	l.writerTotal += batchBytes
 	l.mu.Lock()
 	l.segments = append([]SegmentInfo(nil), l.writerSegments...)
 	l.nextOffset = next
 	l.highWater = next
 	l.mu.Unlock()
+	l.totalSize.Store(l.writerTotal)
 	for i, req := range batch {
 		req.resp <- appendResponse{results: resultsByReq[i]}
 	}
@@ -706,7 +724,9 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 	}
 	l.mu.RLock()
 	hw := l.highWater
-	segs := append([]SegmentInfo(nil), l.segments...)
+	// l.segments is replaced (never mutated) under l.mu, so reading its slice
+	// header is safe after releasing the lock.
+	segs := l.segments
 	l.mu.RUnlock()
 	if offset > hw {
 		return nil, fmt.Errorf("%w: offset %d, high watermark %d", ErrOffsetOutOfRange, offset, hw)
@@ -714,17 +734,23 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 	if offset == hw {
 		return nil, nil
 	}
-	startIdx := -1
-	for i, s := range segs {
-		if s.RecordCount == 0 {
-			continue
-		}
-		if offset >= s.BaseOffset && offset <= s.LastOffset {
-			startIdx = i
-			break
-		}
+	// Segments are sorted and cover a contiguous range below highWater. An
+	// active segment may be empty (RecordCount == 0) after rolling but before
+	// its first append; its LastOffset equals the next offset to assign, so
+	// LastOffset is monotonic across all segments. Binary search the first
+	// segment whose LastOffset reaches offset, then skip an empty active tail
+	// only if it cannot contain committed records (offset < hw).
+	startIdx := sort.Search(len(segs), func(i int) bool {
+		return segs[i].LastOffset >= offset
+	})
+	for startIdx < len(segs) && segs[startIdx].RecordCount == 0 {
+		startIdx++
 	}
-	if startIdx < 0 {
+	if startIdx >= len(segs) {
+		return nil, fmt.Errorf("%w: offset %d not covered by segments", ErrCorruptStorage, offset)
+	}
+	first := segs[startIdx]
+	if offset < first.BaseOffset || offset > first.LastOffset {
 		return nil, fmt.Errorf("%w: offset %d not covered by segments", ErrCorruptStorage, offset)
 	}
 
@@ -749,24 +775,23 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 		if want < s.BaseOffset || want > s.LastOffset {
 			return nil, fmt.Errorf("%w: offset %d not in segment %06d range [%d,%d]", ErrCorruptStorage, want, s.ID, s.BaseOffset, s.LastOffset)
 		}
-		startPos := int64(0)
-		if want > s.BaseOffset {
-			if pos, ok := lookupIndexPosition(segmentIndexPath(l.dir, s.ID), want, s.Size); ok {
-				startPos = pos
-			}
-		}
-		f, err := os.Open(segmentLogPath(l.dir, s.ID))
+		lease, err := l.acquireSegmentReadLease(s.ID)
 		if err != nil {
 			return nil, fmt.Errorf("%w: open segment %06d: %w", ErrCorruptStorage, s.ID, err)
 		}
-		if startPos > 0 {
-			if _, err := f.Seek(startPos, io.SeekStart); err != nil {
-				_ = f.Close()
-				return nil, fmt.Errorf("%w: seek segment %06d: %w", ErrCorruptStorage, s.ID, err)
+		startPos := int64(0)
+		if want > s.BaseOffset && lease.h.idxUsable {
+			if pos, ok := lookupIndexPositionInFile(lease.h.idxFile, want, s.Size); ok {
+				startPos = pos
 			}
 		}
+		remaining := s.Size - startPos
+		if remaining < 0 {
+			remaining = 0
+		}
+		section := io.NewSectionReader(lease.h.logFile, startPos, remaining)
 		br := readBufPool.Get().(*bufio.Reader)
-		br.Reset(f)
+		br.Reset(section)
 		pos := startPos
 		for {
 			rec, n, err := ReadRecord(br, l.opts.MaxMessageSize)
@@ -776,7 +801,7 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 			if err != nil {
 				br.Reset(nil)
 				readBufPool.Put(br)
-				_ = f.Close()
+				l.releaseSegmentReadLease(lease)
 				return nil, fmt.Errorf("%w: segment %06d at byte %d: %w", ErrCorruptStorage, s.ID, pos, err)
 			}
 			recPos := pos
@@ -787,14 +812,14 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 			if rec.Offset > want {
 				br.Reset(nil)
 				readBufPool.Put(br)
-				_ = f.Close()
+				l.releaseSegmentReadLease(lease)
 				return nil, fmt.Errorf("%w: segment %06d at byte %d: offset %d, want %d", ErrCorruptStorage, s.ID, recPos, rec.Offset, want)
 			}
 			recSize, err := RecordSize(rec)
 			if err != nil {
 				br.Reset(nil)
 				readBufPool.Put(br)
-				_ = f.Close()
+				l.releaseSegmentReadLease(lease)
 				return nil, fmt.Errorf("%w: segment %06d at byte %d: %w", ErrCorruptStorage, s.ID, recPos, err)
 			}
 			if len(out) > 0 && maxBytes > 0 && totalBytes+int64(recSize) > maxBytes {
@@ -811,7 +836,7 @@ func (l *PartitionLog) Read(offset uint64, maxCount int, maxBytes int64) ([]Reco
 		}
 		br.Reset(nil)
 		readBufPool.Put(br)
-		_ = f.Close()
+		l.releaseSegmentReadLease(lease)
 	}
 	if !stopped && len(out) < maxCount && want < hw {
 		return nil, fmt.Errorf("%w: missing offsets after %d up to high watermark %d", ErrCorruptStorage, want, hw)

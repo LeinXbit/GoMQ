@@ -313,12 +313,19 @@ func lookupIndexPosition(idxPath string, target uint64, maxSize int64) (int64, b
 	defer func() { _ = f.Close() }()
 
 	var header [IndexHeaderSize]byte
-	if _, err := io.ReadFull(f, header[:]); err != nil {
+	if _, err := f.ReadAt(header[:], 0); err != nil {
 		return 0, false
 	}
 	if err := decodeIndexHeader(header[:]); err != nil {
 		return 0, false
 	}
+	return lookupIndexPositionInFile(f, target, maxSize)
+}
+
+// lookupIndexPositionInFile performs the sparse-index binary search on an
+// already-open, header-validated index file. Using ReadAt keeps the file
+// offset-free so cached read handles can be shared by concurrent readers.
+func lookupIndexPositionInFile(f *os.File, target uint64, maxSize int64) (int64, bool) {
 	info, err := f.Stat()
 	if err != nil || info.Size() < IndexHeaderSize {
 		return 0, false
