@@ -1,6 +1,6 @@
 # GoMQ 存储引擎设计
 
-> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现；S4 Recovery 与崩溃一致性已实现；S5 Consumer Offset 日志已实现）
+> 状态：v1.0 基线（S1 冻结；S3 WAL / Segment / 稀疏索引 / 刷盘已实现；S4 Recovery 与崩溃一致性已实现；S5 Consumer Offset 日志已实现；v1.0.x 整改补充读句柄缓存与 offsets.log 自动压缩/快照）
 > 关联：[architecture.md](architecture.md) · [protocol.md](protocol.md) · [message-lifecycle.md](message-lifecycle.md)
 
 存储引擎是 GoMQ 的核心：消息先追加写入磁盘日志，再对外返回持久化确认；内存中的 Topic 注册表、Offset、消费位点都必须能够从磁盘重建。**WAL 是唯一事实来源。**
@@ -33,7 +33,7 @@
 - 内部保留前缀 `__`（如 `__dlq.`）由 Broker 自动创建；用户通过管理接口创建以 `__` 开头的 Topic 返回 `INVALID_TOPIC`，客户端 PUBLISH 向内部 Topic 发布同样返回 `INVALID_TOPIC`（FETCH 仍允许读取 DLQ）。超长源 Topic 的 DLQ 目录使用截断+SHA-256 后缀的紧凑 Topic 名（规则见 `message-lifecycle.md` 第 6.2 节）。
 - 文件权限：目录 `0755`，文件 `0644`（部署环境可按需收紧）。
 - 所有元数据写入均采用“同目录临时文件 → `fsync` → `rename` → `fsync` 目录”的原子替换流程（Windows 不支持目录句柄 `fsync` 时跳过目录同步，仍执行原子 `rename`）。
-- v1.0 不自动删除/压缩 Segment；磁盘写满时发布失败并返回 `STORAGE_ERROR`，绝不静默丢弃消息。运维清理方式在文档中说明，自动保留策略后置。
+- WAL 消息日志不自动删除或压缩 Segment；磁盘写满时发布失败并返回 `STORAGE_ERROR`，绝不静默丢弃消息。运维清理方式在文档中说明，自动保留策略后置。`consumer_offsets/offsets.log` 是固定小 Key 空间的提交位点日志，按第 8.2 节自动压缩为最新位点快照，不会影响消息日志的保留语义。
 
 ## 2. Topic 元数据（`meta/topics.json`）
 
@@ -120,8 +120,7 @@ Entry（16 字节）: Offset u64 | Position u64      # 重复 N 次
 - 索引写入策略：首条记录一定建索引；之后当新记录起始位置 `>= 上次索引位置 + storage.index_interval` 时追加一条索引（默认 `index_interval = 4096`）。
 - 索引条目按 `Offset` 与 `Position` 严格递增。
 - **索引是可重建的派生数据，不是事实来源**：启动时校验头部与条目（偏移/位置范围、单调性、位置处记录 Offset 是否一致）；缺失、截断、损坏或与实际日志不一致时，通过扫描 `.log` 重建并原子替换。
-- 查找流程：在内存的 Segment 列表中定位 `Offset` 所属 Segment → 在 `.idx` 中二分查找最后一个 `entry.Offset <= Offset` → 从 `entry.Position` 顺序扫描至目标 Offset。
-- 索引刷盘可与数据刷盘合并；索引尾部无效可容忍，读取时以 `.log` 校验为准。
+- 查找流程：在内存的 Segment 列表中按 `LastOffset` 二分定位 `Offset` 所属 Segment（跳过恢复后可能出现的空尾部 Segment）→ 在 `.idx` 中二分查找最后一个 `entry.Offset <= Offset` → 从 `entry.Position` 顺序扫描至目标 Offset。读取端为每 Partition 缓存最多 8 个只读 Segment `.log`/`.idx` 句柄（引用计数 + 空闲 LRU 淘汰，`Close` 清理），日志读取使用独立 `SectionReader` 而不共享文件游标；索引可容忍尾部不完整，读取时以 `.log` 校验为准。
 
 ## 6. 刷盘策略
 
@@ -252,6 +251,6 @@ Broker Ready
   - `broker`：启动时把 topic/partition/logger 传入分区恢复流程，`broker started` 附带整体 `recovery_duration`；损坏数据使 `Start` 返回带位置信息的错误并转为 `Stopped`。
   - `tests/recovery`：真实 Broker 子进程写入过程中随机时刻强制终止（Unix `SIGKILL` / Windows `TerminateProcess`）连续 20 轮，重启后验证所有已确认消息零丢失且 Offset 连续。
 - S5 已实现（`internal/storage` / `internal/broker`）：
-  - `offsets.go`：`consumer_offsets/offsets.log` 的 `GMQO` v1 记录编解码（Group/Topic 名称校验、Partition 范围、CRC32C、尾部截断与损坏分类）、`OffsetsLog.Open` 顺序恢复与同 Key 位点单调校验（回退视为损坏并报告字节位置）、合法不完整尾部截断并 `fsync`、`Append` 追加后 `fsync` 且仅在成功后更新内存最新位点（写/同步失败回滚并粘性失败）、`Lookup`/`Entries`/`Close`。
-  - `broker`：`Start` 在打开分区 WAL 后打开 `offsets.log`，逐条校验引用的 Topic/Partition 存在且 `CommittedOffset <= 高水位`，任何不一致或损坏使启动失败并关闭已打开资源；`Shutdown` 在关闭各分区日志后关闭 offsets 日志；Consumer Group 状态（Owner、In-flight、乱序 ACK、连续位点）位于 `internal/broker/consumer.go`。
+  - `offsets.go`：`consumer_offsets/offsets.log` 的 `GMQO` v1 记录编解码（Group/Topic 名称校验、Partition 范围、CRC32C、尾部截断与损坏分类）、`OpenOffsetsLog` 顺序恢复与同 Key 位点单调校验（回退视为损坏并报告字节位置）、合法不完整尾部截断并 `fsync`、`Append` 由单 writer 组提交（一次写入与一次 `fsync` 后仅更新成功批次的内存最新位点，写/同步失败回滚并粘性失败）、达到阈值时原子压缩为最新位点快照（见 8.2 节）、`Lookup`/`Entries`/`Close`。
+  - `broker`：`Start` 在打开分区 WAL 后打开 `offsets.log`，逐条校验引用的 Topic/Partition 存在且 `CommittedOffset <= 高水位`，任何不一致或损坏使启动失败并关闭已打开资源；`Shutdown` 先停止空闲 consumer janitor，再关闭各分区日志与 offsets 日志；Consumer Group 状态（Owner、In-flight、乱序 ACK、连续位点）位于 `internal/broker/consumer.go`，空闲无引用状态由 janitor 清理但 committed 位点保留在 `offsets.log` 并按需重载。
 - S6：DLQ 复用普通 Topic 日志与记录格式（带 DLQ 元数据 Header，见消息生命周期文档）。

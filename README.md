@@ -114,7 +114,7 @@ docker compose down
 
 ## Configuration
 
-Configuration precedence is: built-in defaults < YAML file < `GOMQ_*` environment variables < startup flags. Unknown YAML fields are rejected. See [configs/gomq.yaml](configs/gomq.yaml) for a complete example.
+Configuration precedence is: built-in defaults < YAML file < `GOMQ_*` environment variables < startup flags. Unknown YAML fields are rejected (the legacy `producer.batch_timeout` key is accepted and ignored). See [configs/gomq.yaml](configs/gomq.yaml) for a complete example.
 
 Key settings:
 
@@ -127,6 +127,7 @@ Key settings:
 | `broker.max_message_size` | `1048576` | Maximum encoded message payload bytes |
 | `storage.sync_policy` | `batch` | `sync` (fsync per append) or `batch` (group commit) |
 | `storage.flush_interval` | `2ms` | Maximum batch group-commit wait |
+| `producer.batch_size` | `100` | Maximum records coalesced into one group-commit batch |
 | `consumer.visibility_timeout` | `30s` | In-flight delivery visibility lease |
 | `consumer.session_timeout` | `30s` | Idle ownership lease timeout |
 | `retry.max_retries` | `3` | NACK failures before moving to DLQ |
@@ -197,7 +198,7 @@ if len(res.Messages) > 0 {
 
 - **Durability**: a successful PUBLISH response is returned only after the record satisfies the configured sync policy. `batch` uses a per-partition writer goroutine and group commit up to `producer.batch_size` or `storage.flush_interval`.
 - **Recovery**: the last segment's legal incomplete tail is truncated on startup; CRC errors or corruption in the middle of the log fail startup with a file/offset location. See [docs/storage.md](docs/storage.md).
-- **Consumption**: a FETCH claims partition ownership for the session; messages enter a bounded in-flight window with a visibility timeout. FETCH does not advance committed offsets. ACK advances the contiguous watermark and persists it to `consumer_offsets/offsets.log` before returning.
+- **Consumption**: a FETCH claims partition ownership for the session; messages enter a bounded in-flight window with a visibility timeout. FETCH does not advance committed offsets. ACK advances the contiguous watermark and persists it to `consumer_offsets/offsets.log` before returning; `offsets.log` automatically compacts to a latest-per-key snapshot after enough superseded records, and idle in-memory consumer state is evicted while committed offsets remain durable.
 - **Failure handling**: NACK schedules ordered per-partition retries with exponential backoff; after `retry.max_retries` failures the message is written to `__dlq.<topic>` before the original offset is committed. DLQ entries preserve original identity metadata in headers. Client PUBLISH to broker-managed `__` topics is rejected with `INVALID_TOPIC`, while FETCH remains available for consuming and auditing DLQ topics; long source names use a compact deterministic DLQ topic name, and DLQ metadata is budgeted to fit `broker.max_message_size`.
 - **At-least-once**: disconnects, lost ACK responses, visibility expiry, or crashes can cause redelivery. Consumers should be idempotent. See [docs/message-lifecycle.md](docs/message-lifecycle.md).
 
@@ -272,9 +273,9 @@ GoMQ v1.0 is intentionally a single-node broker. It does not provide:
 - dynamic consumer-group rebalancing
 - authentication/authorization or TLS
 - Web UI or Grafana dashboards (metrics only)
-- automatic segment retention or compaction
+- automatic WAL segment retention/deletion or message-log compaction (the small `consumer_offsets/offsets.log` file does compact automatically)
 
-Data directories grow with retained messages; operators are responsible for capacity planning and offline archival/cleanup. See [docs/storage.md](docs/storage.md) for disk growth notes.
+Message log directories grow with retained messages; operators are responsible for capacity planning and offline archival/cleanup. See [docs/storage.md](docs/storage.md) for disk growth notes.
 
 ## License
 

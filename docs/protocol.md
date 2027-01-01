@@ -272,7 +272,7 @@ Topic 保护：客户端 PUBLISH 的目标 Topic 不得以内部保留前缀 `__
 
 - 仅分区 Owner 可 ACK，否则返回 `NOT_PARTITION_OWNER`。
 - Offset 必须处于 `[CommittedOffset, HighWatermark)`；对已 ACK 的 Offset 重复 ACK 幂等返回 `OK`；已经 `< CommittedOffset` 的重复 ACK（例如提交成功后响应丢失导致重发）同样幂等返回 `OK` 且不改变位点；其他非法 Offset（如 `>= HighWatermark` 或尚未投递、不在 In-flight 且未 Acked）返回 `INVALID_ACK_OFFSET`。
-- 一个 ACK 批次内任一 Offset 非法时整批拒绝（不产生部分提交）；Broker 标记已 ACK 并清除对应 In-flight；仅当**连续水位**前进时，追加 Consumer Offset 记录并 `fsync` 后才更新内存位点并返回新的 `CommittedOffset`。
+- 一个 ACK 批次内任一 Offset 非法时整批拒绝（不产生部分提交）；Broker 标记已 ACK 并清除对应 In-flight；仅当**连续水位**前进时，追加 Consumer Offset 记录并 `fsync` 后才更新内存位点并返回新的 `CommittedOffset`。并发 ACK 由单 writer 组提交，同一批次共享一次写入与一次 `fsync`，但每个调用方仍等待包含自身记录的那次持久化完成后才收到响应。
 - 乱序 ACK 不会越过空洞：例如 `1✓ 2✓ 3✗ 4✓ 5✓`，提交位点仍为 3（下一条待确认），只有 3 被处理后才推进到 6。
 
 ### 2.5 NACK（0x0005）
@@ -348,7 +348,7 @@ Topic 保护：客户端 PUBLISH 的目标 Topic 不得以内部保留前缀 `__
 | GET | `/api/v1/consumers` | 消费组与提交位点列表（S5 起） | `200 {"groups":[{"name":"order-service","topic":"order.created","offsets":{"0":12}}]}` |
 | GET | `/api/v1/metrics` | 指标 JSON 快照（S8） | `200 {"messages_published_total":0,...}` |
 
-Prometheus 指标独立暴露在 `metrics.port`（默认 `9090`）的 `GET /metrics`，文本格式，仅当 `metrics.enabled = true` 时启动。Prometheus HTTP 服务运行期异常退出会通知主进程，触发优雅关闭并以非零状态码退出。
+Prometheus 指标独立暴露在 `metrics.port`（默认 `9090`）的 `GET /metrics`，文本格式，仅当 `metrics.enabled = true` 时启动。Prometheus HTTP 服务运行期异常退出会通知主进程，触发优雅关闭并以非零状态码退出。标签值有界：非法名称与越界 Partition 归一为 `_invalid`，不存在但格式合法的 Topic 归一为 `_unknown`，消费组标签最多保留 256 个不同合法名称、其余归一为 `_other`。
 
 > **S8 实现说明**：以上端点已全部落地在 `internal/httpapi`，由 `cmd/broker` 在 Broker 进入 Running 后启动，随 Broker 关闭而优雅关闭；`/api/v1/metrics` 返回聚合 JSON 快照，独立 `/metrics` 端口返回 Prometheus 文本格式（含运行时指标与 `gomq_active_connections`、`gomq_active_sessions`、`gomq_storage_bytes`、`gomq_consumer_lag` 等）。
 

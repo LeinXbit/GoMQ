@@ -222,4 +222,4 @@ Producer ──PUBLISH──▶ Broker 写入 WAL（按 sync_policy 刷盘）─
 - Exactly-once、事务消息、幂等 Producer、跨 Partition/跨 Topic 原子写入。
 - 动态 Rebalance、自动分区再均衡、消费者组协调协议（JoinGroup/SyncGroup 等）。
 - 消息 TTL、延迟队列、优先级队列、消息压缩、Header 过滤。
-- 自动数据保留与删除（Retention/Compaction）。
+- 自动数据保留与删除（消息 WAL Segment 的 Retention/Compaction）；`consumer_offsets/offsets.log` 仅对自身位点 Key 空间自动压缩为最新位点快照，不属于消息数据的保留/压缩策略。

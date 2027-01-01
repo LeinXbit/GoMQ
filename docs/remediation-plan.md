@@ -86,8 +86,9 @@
    - 完整 108 单元 Benchmark 重跑并更新 `docs/benchmark.md` 与 `docs/benchmark-results.json`：相对 v1.0.0 基线，`sync` 单元 msg/s 中位数 893 → 5,737（6.42×，36/36 提升），`batch` 3,317 → 8,720（2.63×，34/36 提升）；`batch` 10 KiB × 并发 100 × batch 50/100 两个单元回退（−29%/−27%），已记录为后续调优目标；未改动的 memory 基线本轮吞吐也低约 43%，提示存在宿主机波动。
    - Docker 冒烟：当前代码重新构建 `gomq:v1.0.0` 镜像，以 `GOMQ_TCP_PORT=19192`、`GOMQ_HTTP_PORT=18180`、`GOMQ_METRICS_PORT=19190` 启动 Compose；容器以 `uid=10001(gomq)` 运行并达到 `healthy`；HTTP 创建 `smoke.topic`，容器内 `gomqctl publish` 写入后 `docker compose restart`，恢复健康后 `gomqctl fetch` 读回未提交消息；重启后再次发布并确认 `/metrics` 输出 `gomq_messages_published_total` 与 `gomq_storage_bytes`；最后 `docker compose down -v` 清理测试容器与卷。
 
-## 阶段 4：发布收尾
+## 阶段 4：发布收尾（已完成）
 
-- 更新 CHANGELOG、README 与协议/存储文档中受影响的说明。
-- 确认无新增第三方依赖、无本机路径/密钥泄露。
-- 按主题整理提交并推送到 `origin/main`，等待验收后再评估是否发布 v1.0.1。
+- 更新 `CHANGELOG.md`（Unreleased，含 Changed/Removed/Fixed 分类）、`README.md`（补充 `producer.batch_size` 配置表项、旧 `batch_timeout` 兼容说明、`offsets.log` 自动压缩与空闲状态清理/标签基数说明，并澄清限制项仅针对消息日志自动保留/压缩）及 `docs/protocol.md`、`docs/storage.md`、`docs/architecture.md`、`docs/message-lifecycle.md`、`docs/testing.md` 中受影响的说明。
+- 确认 `go.mod`/`go.sum` 相对 v1.0.0 无变化，直接外部依赖仍仅 `gopkg.in/yaml.v3` 与 `github.com/prometheus/client_golang`。
+- 扫描全部跟踪文件，未发现本机绝对路径、密钥、凭证或未跟踪的本地数据/环境文件；工作区保持干净。
+- 按主题整理提交并推送到 `origin/main`；未创建 `v1.0.1` 标签或 Release，等待验收后再评估是否发布。

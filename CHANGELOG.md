@@ -11,7 +11,6 @@ All notable changes to GoMQ are documented here. The format follows Keep a Chang
 - `offsets.log` now automatically compacts to a sorted latest-per-key snapshot after enough superseded records (default 4 MiB and 1024 redundant records), using temp file + `fsync` + atomic rename; recovery and regression-detection semantics are unchanged.
 - Prometheus labels are bounded: invalid names and out-of-range partitions collapse to `_invalid`, unknown valid topics to `_unknown`, and consumer group labels beyond 256 distinct values to `_other`.
 - Idle in-memory consumer state is evicted by a background janitor after 10 minutes without active references or owner/in-flight/retry state; committed offsets stay durable and are reloaded on demand.
-- Removed the unused `producer.batch_timeout` configuration field, environment variable, and sample entry; legacy YAML files containing `producer.batch_timeout` still load and the value is ignored.
 - Default `storage.flush_interval` reduced from `100ms` to `2ms` so single-request `batch`-policy publishes do not pay a fixed 100ms latency.
 - `PartitionLog` batch gathering now drains already-queued append requests before waiting out `flush_interval`.
 - Consumer offset persist log now uses a group-commit writer: concurrent ACKs across groups coalesce into one write and one `fsync` while each caller still waits for its own durable offset.
@@ -20,6 +19,10 @@ All notable changes to GoMQ are documented here. The format follows Keep a Chang
 - `gomqctl` default client IDs now include the process ID and an atomic sequence suffix so concurrent invocations do not fence each other.
 - HTTP management API now configures read, write, and idle timeouts, returns JSON 404/405 responses (with `Allow` on 405), and hides internal error details behind generic `500 INTERNAL_ERROR` responses.
 - Prometheus HTTP server failures now notify the broker process, which performs a graceful shutdown and exits non-zero.
+
+### Removed
+
+- Removed the unused `producer.batch_timeout` configuration field, environment variable, and sample entry; legacy YAML files containing `producer.batch_timeout` still load and the value is ignored.
 
 ### Fixed
 

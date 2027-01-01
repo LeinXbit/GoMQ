@@ -95,3 +95,14 @@ Profile 定位：
 - `cmd/broker/main_test.go`：真实启动 `run`，通过 HTTP 创建 Topic，TCP SDK 完成 PUBLISH/FETCH/ACK 后校验 `/api/v1/metrics` 与独立 Prometheus `/metrics`；取消 Context 后退出码 0；`metrics.enabled=false` 时不占用 Prometheus 端口。
 - Docker Compose 实测（本机 Windows 11 + Docker Desktop 29.7.2 / Compose v5.3.1）：因宿主 8080 被占用，使用 `GOMQ_TCP_PORT=19092`、`GOMQ_HTTP_PORT=18080`、`GOMQ_METRICS_PORT=19090` 启动；容器以 `uid=10001(gomq)` 运行，healthcheck 达到 `healthy`；HTTP 创建 `order.created`（3 分区）、`gomqctl` 发布并 FETCH 到消息、`/api/v1/metrics` 与 `/metrics` 均返回预期指标；`docker compose restart gomq` 后健康检查恢复且未提交消息可再次 FETCH（持久化卷与恢复有效）；`docker compose down` 正常停止。
 - Benchmark：完整 108 单元结果与复现命令见 [benchmark.md](benchmark.md)（`go test -count=1 ./...` 与 `-race` 在 S8 代码合入后全部通过）。
+
+## 7. v1.0.x 整改验证（Unreleased）
+
+- 新增/补充测试：
+  - `internal/storage`：读句柄缓存并发与 `Close` 清理、`TotalSize` 原子计数、恢复后空尾部 Segment 读取、`offsets.log` 阈值压缩/重开/追加、组提交与失败注入回归。
+  - `internal/broker`：批量 PUBLISH 连续 Offset/原子失败、细粒度 consumer 锁与并发会话、空闲状态清理与 committed 重载、活跃引用保护、指标标签基数上限（`_invalid`/`_unknown`/`_other`）、DLQ 长名称与字节/Header 预算、内部 `__` Topic 发布保护。
+  - `internal/config` / `internal/httpapi` / `internal/network` / `pkg/client` / `cmd/gomqctl`：旧 `producer.batch_timeout` YAML 兼容与未知字段拒绝、HTTP JSON 404/405 与内部错误脱敏、SDK `Close` 中断/`ErrBroken`/`PublishBatch` 部分成功、CLI ClientID 唯一性。
+- 验证门槛：`gofmt -l .` 无输出，`go vet ./...`、`go build ./...`、`go test -count=1 ./...`、`go test -race -count=1 ./...` 全部通过；`tests/recovery` 强制终止 20 轮在 `-race` 下多轮复验通过。
+- 完整 Benchmark 已重跑并更新 [benchmark.md](benchmark.md) 与 [benchmark-results.json](benchmark-results.json)：相对 v1.0.0，`sync` 单元 msg/s 中位数 `893 → 5,737`（6.42×，36/36 提升），`batch` `3,317 → 8,720`（2.63×，34/36 提升）；`batch` 10 KiB × 并发 100 × batch 50/100 两个单元回退（−29%/−27%）已记录为后续调优项。
+- Docker 冒烟：当前代码重建镜像并以 `uid=10001(gomq)` 运行达到 `healthy`；完成 HTTP 创建 Topic、`gomqctl publish`、`docker compose restart` 后 `gomqctl fetch` 读回未提交消息、Prometheus `/metrics` 指标输出验证，并清理测试容器与卷。
+- 依赖与仓库卫生：`go.mod`/`go.sum` 相对 v1.0.0 无变化（直接外部依赖仅 `gopkg.in/yaml.v3` 与 `github.com/prometheus/client_golang`）；已扫描跟踪文件，无本机绝对路径、密钥或未跟踪的本地数据/环境文件。

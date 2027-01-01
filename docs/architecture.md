@@ -1,6 +1,6 @@
 # GoMQ 架构设计
 
-> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / ACK / Owner 租约 / offsets.log 与 S6 Retry / DLQ 已落地）
+> 状态：v1.0 基线（S1 冻结；S5 Consumer Group / ACK / Owner 租约 / offsets.log 与 S6 Retry / DLQ 已落地；v1.0.x 整改已落地，见第 17 节）
 > 关联文档：[protocol.md](protocol.md) · [storage.md](storage.md) · [message-lifecycle.md](message-lifecycle.md) · [design-decisions.md](design-decisions.md) · [development-plan.md](development-plan.md)
 
 ## 1. 定位与边界
@@ -145,10 +145,10 @@ Consumer ──NACK──▶ Retry Manager：尝试次数 +1
 
 | 机制 | 使用位置 | 说明 |
 |---|---|---|
-| Goroutine | 每连接读/写循环、每分区 Writer | 每个 Goroutine 都有明确退出路径，由 Context 或连接关闭驱动；S5/S6 不引入后台重试/租约计时 Goroutine，到期状态由 FETCH 长轮询与请求路径惰性清理 |
-| Channel | 发布请求交给 Partition Writer、批量提交队列、关闭信号 | 用于传递所有权与任务；不把全部逻辑塞进 Channel |
-| Mutex / RWMutex | Broker 状态、Topic 注册表、Group 状态、In-flight/Retry 表 | 保护短临界区；DLQ Topic 创建在释放 consumerMu 后按全局锁顺序执行，DLQ 追加与 offsets 提交在相应状态锁下同步完成 |
-| Atomic | 计数器、指标、状态快照 | 轻量计数与无锁读 |
+| Goroutine | 每连接读/写循环、每分区 WAL Writer、offsets.log 单 writer、空闲 consumer janitor | 每个 Goroutine 都有明确退出路径，由 Context、连接关闭、Broker Shutdown 或关闭信号驱动；重试/租约到期仍由 FETCH 长轮询与请求路径惰性处理，不引入后台重试 Goroutine |
+| Channel | 发布请求交给 Partition Writer、offsets.log 组提交队列、关闭信号 | 用于传递所有权与任务；不把全部逻辑塞进 Channel |
+| Mutex / RWMutex | Broker 状态、Topic 注册表、`consumerMu`、每 `consumerState.mu`、`PartitionLog` 锁与读缓存 `readMu`、指标标签 limiter | 保护短临界区；`consumerMu` 只保护 `consumers` 注册表、状态引用计数与 `offsetsLog` 指针，具体状态由独立 `st.mu` 保护；DLQ Topic 创建在释放 `st.mu` 后执行并按锁顺序重新加锁复核；读缓存句柄使用引用计数与 LRU 淘汰 |
+| Atomic | 计数器、指标、状态快照、`PartitionLog.TotalSize`、`consumerState.lastUsed` | 轻量计数与无锁读 |
 | Context | 请求超时、优雅关闭、长轮询 FETCH | 取消信号向下传递，阻塞操作必须可中断；连接 Context 与服务级长轮询 Context 分离，Shutdown 只取消长轮询、不取消已进入处理器的写请求 |
 | 在途请求计数 | `network.Server` 连接级 `inflight` | 每个连接串行处理 Request/Response；请求进入处理器时在 `Server.mu` 下计数，Shutdown 据其区分空闲连接（立即关闭）与在途请求（排空后关闭） |
 | Worker Pool | 当前 v1.0 重试/DLQ 不引入独立 Worker Pool | DLQ 写入复用目标分区 WAL Writer；重试到期由长轮询唤醒后同步重投 |
@@ -158,7 +158,7 @@ Consumer ──NACK──▶ Retry Manager：尝试次数 +1
 - **同一 Partition 写入串行、跨 Partition 并行**。
 - **同一 Consumer Group 的同一 Partition 同一时刻只有一个 Owner Consumer**；但该 Consumer 可持有有限数量（`consumer.max_inflight`）的在途消息。
 - **不按最大 ACK 推进位点**：只提交连续水位（见消息生命周期文档）。
-- 全局锁顺序：`b.mu`（Broker/Topic 注册表）→ `consumerMu`（Group/In-flight/Retry）→ 分区内部短锁；持有 `consumerMu` 的路径不获取 `b.mu`（NACK 需创建/查找 DLQ Topic 时先释放 `consumerMu`，创建后重新加锁并复核所有权、In-flight 与 Attempt 状态）；`p.append`/`p.read` 不获取 Broker 或消费组锁。
+- 锁顺序：`b.mu` 保护 Broker 状态与 Topic 注册表；`consumerMu` 只保护 `consumers` 注册表、`refs` 与 `offsetsLog` 指针，不跨 FETCH 读盘、ACK/NACK 提交或会话扫描持有；每个 `(group, topic, partition)` 由独立 `st.mu` 串行化其状态，空消费者清理 janitor 遵循 `consumerMu → st.mu` 顺序。NACK 在需要创建/查找 DLQ Topic 时先释放 `st.mu`，执行 `ensureDLQTopic`（获取 `b.mu`）后重新加锁并复核所有权、In-flight 与 Attempt 状态；`Fetch`/`Ack`/`Nack` 通过 `refs` 固定状态避免被 janitor 回收。`p.append`/`p.read` 不获取 Broker 或消费组锁；存储层每 Partition 读缓存与 offsets.log writer 使用各自的内部锁。
 - **关闭时在途请求排空（S7）**：每连接读循环在完整读到一个 Request 帧后登记 `inflight`，处理并写回响应后清除；`Server.Shutdown` 在 `Server.mu` 下置 `shuttingDown`、快照空闲连接并立即关闭；长轮询 FETCH 的 Context 合并连接 Context 与服务级长轮询 Context，Shutdown 取消后者使长轮询快速返回；已进入处理器的 PUBLISH/ACK/NACK 使用连接自身 Context 继续执行，响应写回后读循环发现关闭标志并退出，连接关闭并释放会话。因此不会出现“关闭时取消正在落盘的发布请求”或“等待长轮询自然超时”两类问题。
 
 ## 6. 生命周期与优雅关闭
@@ -183,7 +183,7 @@ New ──Shutdown()────────────────────
 5. 关闭日志文件、停止后台 Goroutine（等待 WaitGroup）。
 6. 状态置为 `Stopped`，进程退出。
 
-S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（每次 ACK 水位推进已即时 `fsync`）；S6 的重试与 DLQ 写入均在请求处理路径内完成（无独立后台重试 Goroutine/队列），DLQ 本地副本已按分区刷盘策略落盘，offsets 每次推进即时 `fsync`；S7 明确 `Server.Shutdown` 的在途排空语义（关闭空闲连接、取消长轮询、已进入处理器的写请求完成后写回响应再关闭连接），关闭顺序不变。
+S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分区日志（`network.Server` 由进程入口启动并在 Broker 关闭前关闭）；S3 将分区日志替换为每分区独立 WAL Writer，`Broker.Shutdown` 通过关闭各 Topic/Partition 日志排空已接收追加请求、同步活动 Segment 与索引并关闭文件；S4 补齐启动恢复（扫描校验、最后 Segment 合法不完整尾部截断、索引重建与恢复耗时日志）；S5 接入内存 Consumer 状态与持久化 `offsets.log`，`Broker.Shutdown` 在关闭分区日志后关闭 offsets 日志（offsets 记录由单 writer 组提交，每个调用方返回前包含自身记录的 `fsync` 已完成；空闲 consumer janitor 在关闭阶段先停止并等待退出）；S6 的重试与 DLQ 写入均在请求处理路径内完成（无独立后台重试 Goroutine/队列），DLQ 本地副本已按分区刷盘策略落盘；S7 明确 `Server.Shutdown` 的在途排空语义（关闭空闲连接、取消长轮询、已进入处理器的写请求完成后写回响应再关闭连接），关闭顺序不变。
 
 ## 7. 错误模型
 
@@ -198,7 +198,8 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 ## 8. 可观测性
 
 - 日志：`log/slog` 结构化输出，默认字段 `time/level/msg`，业务字段 `component`、`broker_id`、`topic`、`partition`、`offset`、`request_id`、`error`；高频消息路径禁止逐条 INFO 日志。
-- 指标（S8）：发布/消费/失败计数、发布/消费耗时、活跃连接数、存储字节数、消费积压、重试次数、DLQ 数量。
+- 指标（S8）：发布/消费/失败计数、发布/消费耗时、活跃连接数、存储字节数、消费积压、重试次数、DLQ 数量；标签值有界（非法名称/越界 Partition → `_invalid`，未知合法 Topic → `_unknown`，消费组超过 256 个不同合法名称后 → `_other`）。
+- 内存治理：空闲且无活跃引用的 per-partition consumer 状态默认 10 分钟后由 janitor 清理，committed offset 保留在 `offsets.log` 并按需重载。
 - 性能分析：`go test -bench`、`-race`、`pprof`（CPU/Heap/Block/Mutex）、`Goroutine` 泄漏检查。
 
 ## 9. 依赖约束
@@ -271,3 +272,12 @@ S1 阶段仅包含状态机与元数据落盘；S2 接入 TCP 服务与内存分
 - `pkg/client`：新增 `PublishBatch`（单 PUBLISH 帧多条消息，逐条结果返回）。
 - `cmd/benchmark`：D15 标准矩阵（消息大小 × 并发 × 策略 × 批量）基准程序，支持 `-duration/-warmup/-rounds/-sizes/-concurrency/-policies/-batches/-out/-markdown`，输出 JSON 与 Markdown；实现固定桶延迟直方图与跨平台进程 CPU/IO/RSS 采集（Windows 进程计数器，Linux/Unix `/proc`）。
 - 部署与交付：多阶段 `Dockerfile`（非 root `gomq` 用户、`/data` 卷）、`docker-compose.yml`（loopback 绑定、healthcheck、host 端口可由 `GOMQ_TCP_PORT`/`GOMQ_HTTP_PORT`/`GOMQ_METRICS_PORT` 覆盖）、`.dockerignore`、`.github/workflows/ci.yml`（gofmt/vet/build/test/race + Docker 构建）、`scripts/benchmark.{sh,ps1}`、`Makefile` 新增 benchmark/docker 目标、`README.md`、`CHANGELOG.md`、`api/openapi.yaml`、`docs/benchmark.md` 与原始 `docs/benchmark-results.json`；版本常量升级为 `v1.0.0`。
+
+## 17. v1.0.x 整改落地范围（Unreleased）
+
+完整审计与逐项验证记录见 [remediation-plan.md](remediation-plan.md)，测试证据见 [testing.md](testing.md)，复测结果见 [benchmark.md](benchmark.md)。
+
+- **性能与并发**：同一 PUBLISH 帧内连续、同 `(topic, partition)` 的有效记录聚合为一次 `Broker.PublishBatch` / 分区 `AppendBatch` 写盘并按组返回结果；默认 `storage.flush_interval` 降至 `2ms`，`batch` 组提交先排空已入队请求；全局 `consumerMu` 拆分为注册表短锁 + 每状态 `st.mu`；`offsets.log` 改为单 writer 组提交。
+- **存储读路径与位点日志**：每 Partition 最多缓存 8 个只读 Segment `.log`/`.idx` 句柄（引用计数 + LRU 淘汰），`Read` 使用 `LastOffset` 二分、`SectionReader` 读取与索引 `ReadAt` 二分，`ReadRecord` 避免二次拷贝；`PartitionLog.TotalSize` 改为写路径原子计数；`offsets.log` 默认在 ≥ 4 MiB 且 ≥ 1024 条冗余记录后原子压缩为最新位点快照，恢复/单调校验/尾部截断语义不变；修复恢复后空尾部 Segment 读取误报损坏的问题。
+- **边界与治理**：DLQ 长 Topic 名确定性截断+SHA-256、DLQ 消息字节/Header 预算；客户端 PUBLISH 拒绝内部 `__` 前缀 Topic（FETCH 仍可审计 DLQ）；SDK 拆分调用/状态锁、`Close` 中断在途调用、`ErrBroken` 与 `PublishBatch` 部分成功语义；`gomqctl` 默认 ClientID 唯一化；HTTP 管理与 Prometheus 服务增加超时、JSON 404/405、内部错误脱敏及异常退出通知；指标标签基数受限；空闲 consumer 状态清理；移除未使用的 `producer.batch_timeout`（旧 YAML 兼容忽略）。
+- **约束**：未新增第三方依赖（仍仅 `gopkg.in/yaml.v3` 与 `github.com/prometheus/client_golang`）；对外协议版本与 WAL/Offset 磁盘格式保持 v1 兼容。
