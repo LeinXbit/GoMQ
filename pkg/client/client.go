@@ -18,6 +18,10 @@ import (
 // ErrClosed is returned after Close has been called.
 var ErrClosed = errors.New("client: closed")
 
+// ErrBroken is returned when the connection was invalidated by a previous
+// timeout, cancellation, transport failure, or protocol desynchronization.
+var ErrBroken = errors.New("client: connection broken")
+
 var clientSeq atomic.Uint64
 
 // Client roles accepted by CONNECT.
@@ -40,13 +44,16 @@ type Header = protocol.Header
 
 // Client is a synchronous GoMQ TCP client. Calls on one Client are serialized;
 // use separate Clients (connections) for concurrent producers/consumers.
+// Close may be called concurrently with an in-flight call and interrupts it.
 type Client struct {
-	mu            sync.Mutex
+	callMu        sync.Mutex
+	stateMu       sync.Mutex
 	conn          net.Conn
 	nextRequestID uint32
 	maxFrameSize  int
 	info          protocol.ConnectResponse
 	closed        bool
+	brokenErr     error
 }
 
 // Dial connects to addr and performs the CONNECT handshake.
@@ -80,17 +87,17 @@ func Dial(ctx context.Context, addr string, opts Options) (*Client, error) {
 		ClientInfo: opts.ClientInfo,
 	})
 	if err != nil {
-		_ = nc.Close()
+		_ = c.Close()
 		return nil, err
 	}
 	payload, err := c.do(ctx, protocol.CmdConnect, body)
 	if err != nil {
-		_ = nc.Close()
+		_ = c.Close()
 		return nil, err
 	}
 	info, err := protocol.DecodeConnectResponse(payload)
 	if err != nil {
-		_ = nc.Close()
+		_ = c.Close()
 		return nil, fmt.Errorf("decode CONNECT response: %w", err)
 	}
 	c.info = info
@@ -103,23 +110,71 @@ func Dial(ctx context.Context, addr string, opts Options) (*Client, error) {
 // Info returns the negotiated CONNECT response from the server.
 func (c *Client) Info() protocol.ConnectResponse { return c.info }
 
-// Close closes the underlying connection. It is safe to call more than once.
+// Close closes the underlying connection. It is safe to call more than once
+// and does not wait for an in-flight request; closing the socket immediately
+// unblocks reads/writes in progress.
 func (c *Client) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.stateMu.Lock()
 	if c.closed {
+		c.stateMu.Unlock()
 		return nil
 	}
 	c.closed = true
-	return c.conn.Close()
+	conn := c.conn
+	c.conn = nil
+	c.stateMu.Unlock()
+	if conn == nil {
+		return nil
+	}
+	err := conn.Close()
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+func (c *Client) connection() (net.Conn, error) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	if c.closed {
+		return nil, ErrClosed
+	}
+	if c.brokenErr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrBroken, c.brokenErr)
+	}
+	if c.conn == nil {
+		return nil, ErrBroken
+	}
+	return c.conn, nil
+}
+
+// recordFailure invalidates the connection after an operation fails so no
+// later call can read a late response from the old stream. It returns ErrClosed
+// when Close raced with the failure, otherwise cause.
+func (c *Client) recordFailure(cause error) error {
+	c.stateMu.Lock()
+	closed := c.closed
+	if !closed && c.brokenErr == nil {
+		c.brokenErr = cause
+		if c.conn != nil {
+			_ = c.conn.Close()
+			c.conn = nil
+		}
+	}
+	c.stateMu.Unlock()
+	if closed {
+		return ErrClosed
+	}
+	return cause
 }
 
 func (c *Client) do(ctx context.Context, cmd protocol.Command, body []byte) ([]byte, error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.callMu.Lock()
+	defer c.callMu.Unlock()
 
-	if c.closed {
-		return nil, ErrClosed
+	conn, err := c.connection()
+	if err != nil {
+		return nil, err
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -141,46 +196,46 @@ func (c *Client) do(ctx context.Context, cmd protocol.Command, body []byte) ([]b
 	if !ok {
 		deadline = time.Now().Add(10 * time.Second)
 	}
-	if err := c.conn.SetDeadline(deadline); err != nil {
-		return nil, err
+	if err := conn.SetDeadline(deadline); err != nil {
+		return nil, c.recordFailure(err)
 	}
 	stop := context.AfterFunc(ctx, func() {
-		_ = c.conn.SetDeadline(time.Now())
+		_ = conn.SetDeadline(time.Now())
 	})
 	defer stop()
 
-	if err := protocol.WriteFrame(c.conn, req); err != nil {
+	if err := protocol.WriteFrame(conn, req); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, c.recordFailure(ctxErr)
 		}
-		return nil, err
+		return nil, c.recordFailure(err)
 	}
-	resp, err := protocol.ReadFrame(c.conn, c.maxFrameSize)
+	resp, err := protocol.ReadFrame(conn, c.maxFrameSize)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, c.recordFailure(ctxErr)
 		}
-		return nil, err
+		return nil, c.recordFailure(err)
 	}
 	if resp.Type != protocol.FrameTypeResponse {
-		return nil, fmt.Errorf("unexpected frame type %d", resp.Type)
+		return nil, c.recordFailure(fmt.Errorf("unexpected frame type %d", resp.Type))
 	}
 	if resp.RequestID != req.RequestID {
-		return nil, fmt.Errorf("request id mismatch: got %d want %d", resp.RequestID, req.RequestID)
+		return nil, c.recordFailure(fmt.Errorf("request id mismatch: got %d want %d", resp.RequestID, req.RequestID))
 	}
 	if resp.Command == protocol.CmdError {
 		env, err := protocol.DecodeEnvelope(resp.Body)
 		if err != nil {
-			return nil, fmt.Errorf("decode ERROR frame: %w", err)
+			return nil, c.recordFailure(fmt.Errorf("decode ERROR frame: %w", err))
 		}
 		return nil, &protocol.StatusError{Status: env.Status, Message: env.Message}
 	}
 	if resp.Command != cmd {
-		return nil, fmt.Errorf("command mismatch: got %s want %s", resp.Command, cmd)
+		return nil, c.recordFailure(fmt.Errorf("command mismatch: got %s want %s", resp.Command, cmd))
 	}
 	env, err := protocol.DecodeEnvelope(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("decode response envelope: %w", err)
+		return nil, c.recordFailure(fmt.Errorf("decode response envelope: %w", err))
 	}
 	if env.Status != protocol.StatusOK {
 		return nil, &protocol.StatusError{Status: env.Status, Message: env.Message}
@@ -270,8 +325,12 @@ func (c *Client) Publish(ctx context.Context, topic string, partition int32, msg
 }
 
 // PublishBatch sends multiple messages to the same topic and partition in one
-// PUBLISH frame. It returns one result per input message. If any record is
-// rejected the call returns an error for the first rejected record.
+// PUBLISH frame. The returned slice always has one entry per input: accepted
+// records contain their partition/offset/timestamp, while rejected records
+// have Partition = -1. If any record is rejected, the call returns those
+// partial results together with an error describing each rejected record, so
+// callers can retry only the rejected entries instead of duplicating accepted
+// ones.
 func (c *Client) PublishBatch(ctx context.Context, topic string, partition int32, msgs []Message) ([]PublishResult, error) {
 	if len(msgs) == 0 {
 		return nil, errors.New("client: at least one message is required")
@@ -311,14 +370,26 @@ func (c *Client) PublishBatch(ctx context.Context, topic string, partition int32
 		return nil, fmt.Errorf("unexpected publish result count %d (want %d)", len(resp.Results), len(msgs))
 	}
 	out := make([]PublishResult, len(resp.Results))
+	var failures []error
 	for i, res := range resp.Results {
 		if res.Status != protocol.StatusOK {
-			return nil, &protocol.StatusError{Status: res.Status, Message: fmt.Sprintf("publish record %d rejected", i)}
+			out[i] = PublishResult{Partition: -1}
+			failures = append(failures, &protocol.StatusError{
+				Status:  res.Status,
+				Message: fmt.Sprintf("publish record %d rejected: %s", i, res.Status),
+			})
+			continue
 		}
 		out[i] = PublishResult{Partition: res.Partition, Offset: res.Offset}
 		if res.Timestamp > 0 {
 			out[i].Timestamp = time.UnixMilli(res.Timestamp).UTC()
 		}
+	}
+	if len(failures) == 1 {
+		return out, failures[0]
+	}
+	if len(failures) > 1 {
+		return out, errors.Join(failures...)
 	}
 	return out, nil
 }

@@ -225,6 +225,9 @@ func TestClientContextCancelUnblocksFetch(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Fetch did not return after context cancel")
 	}
+	if _, err := c.Ping(context.Background()); !errors.Is(err, ErrBroken) {
+		t.Fatalf("Ping after cancel err = %v, want ErrBroken", err)
+	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
@@ -289,6 +292,128 @@ func TestClientNackRoundTrip(t *testing.T) {
 	}
 	if res.Attempt != 2 || res.MaxRetries != 3 || res.RetryAfterMs != 250 || !res.WillRetry || res.DeadLettered || res.CommittedOffset != 7 {
 		t.Fatalf("Nack result = %+v", res)
+	}
+}
+
+func TestClientCloseInterruptsInFlightCall(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		_, _ = protocol.ReadFrame(nc, 1<<20)
+		_, _ = io.Copy(io.Discard, nc)
+	})
+	c := dialFake(t, addr)
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := c.Ping(context.Background())
+		errCh <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	start := time.Now()
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrClosed) {
+			t.Fatalf("in-flight Ping err = %v, want ErrClosed", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not interrupt in-flight Ping")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("Close took %v, want immediate", elapsed)
+	}
+	if _, err := c.Ping(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Ping after Close err = %v, want ErrClosed", err)
+	}
+}
+
+func TestClientTimeoutMarksConnectionBroken(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		_, _ = protocol.ReadFrame(nc, 1<<20)
+		_, _ = io.Copy(io.Discard, nc)
+	})
+	c := dialFake(t, addr)
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if _, err := c.Ping(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Ping timeout err = %v, want DeadlineExceeded", err)
+	}
+	if _, err := c.Ping(context.Background()); !errors.Is(err, ErrBroken) {
+		t.Fatalf("Ping after timeout err = %v, want ErrBroken", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close after broken: %v", err)
+	}
+	if _, err := c.Ping(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("Ping after Close err = %v, want ErrClosed", err)
+	}
+}
+
+func TestClientPublishBatchPartialSuccess(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		req, err := protocol.DecodePublishRequest(f.Body)
+		if err != nil || len(req.Records) != 3 {
+			return
+		}
+		payload, _ := protocol.EncodePublishResponse(protocol.PublishResponse{Results: []protocol.PublishResult{
+			{Status: protocol.StatusOK, Partition: 0, Offset: 5, Timestamp: 1700000000123},
+			{Status: protocol.StatusInvalidTopic, Partition: -1},
+			{Status: protocol.StatusOK, Partition: 0, Offset: 6, Timestamp: 1700000000456},
+		}})
+		_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload}))
+	})
+	c := dialFake(t, addr)
+	msgs := []Message{{Value: []byte("a")}, {Value: []byte("b")}, {Value: []byte("c")}}
+	out, err := c.PublishBatch(context.Background(), "orders", 0, msgs)
+	var se *protocol.StatusError
+	if !errors.As(err, &se) || se.Status != protocol.StatusInvalidTopic {
+		t.Fatalf("PublishBatch err = %v, want StatusError INVALID_TOPIC", err)
+	}
+	if len(out) != 3 {
+		t.Fatalf("PublishBatch result count = %d, want 3", len(out))
+	}
+	if out[0].Partition != 0 || out[0].Offset != 5 || out[0].Timestamp.UnixMilli() != 1700000000123 {
+		t.Fatalf("result 0 = %+v", out[0])
+	}
+	if out[1].Partition != -1 || out[1].Offset != 0 || !out[1].Timestamp.IsZero() {
+		t.Fatalf("rejected result 1 = %+v, want zero-value offset and Partition -1", out[1])
+	}
+	if out[2].Partition != 0 || out[2].Offset != 6 || out[2].Timestamp.UnixMilli() != 1700000000456 {
+		t.Fatalf("result 2 = %+v", out[2])
+	}
+}
+
+func TestClientPublishBatchMultipleFailuresJoined(t *testing.T) {
+	addr := fakeServer(t, func(nc net.Conn) {
+		f, err := protocol.ReadFrame(nc, 1<<20)
+		if err != nil {
+			return
+		}
+		payload, _ := protocol.EncodePublishResponse(protocol.PublishResponse{Results: []protocol.PublishResult{
+			{Status: protocol.StatusInvalidTopic, Partition: -1},
+			{Status: protocol.StatusInvalidRequest, Partition: -1},
+			{Status: protocol.StatusOK, Partition: 0, Offset: 9, Timestamp: 1700000000999},
+		}})
+		_ = protocol.WriteFrame(nc, protocol.NewResponse(f, protocol.Envelope{Status: protocol.StatusOK, Payload: payload}))
+	})
+	c := dialFake(t, addr)
+	out, err := c.PublishBatch(context.Background(), "orders", 0, []Message{{Value: []byte("a")}, {Value: []byte("b")}, {Value: []byte("c")}})
+	if err == nil {
+		t.Fatal("PublishBatch with two rejected records returned nil error")
+	}
+	var se *protocol.StatusError
+	if !errors.As(err, &se) || se.Status != protocol.StatusInvalidTopic {
+		t.Fatalf("joined error = %v, want to wrap INVALID_TOPIC", err)
+	}
+	if !strings.Contains(err.Error(), "publish record 0") || !strings.Contains(err.Error(), "publish record 1") {
+		t.Fatalf("joined error should identify both failed records: %v", err)
+	}
+	if len(out) != 3 || out[0].Partition != -1 || out[1].Partition != -1 || out[2].Offset != 9 {
+		t.Fatalf("partial results = %+v", out)
 	}
 }
 
