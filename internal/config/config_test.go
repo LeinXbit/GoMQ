@@ -71,6 +71,36 @@ func TestEmptyYAMLFileUsesDefaults(t *testing.T) {
 	}
 }
 
+func TestLegacyProducerBatchTimeoutAcceptedAndIgnored(t *testing.T) {
+	path := writeTempConfig(t, `
+producer:
+  batch_size: 42
+  batch_timeout: 25ms
+`)
+	cfg, err := Load(path, noEnv, Overrides{})
+	if err != nil {
+		t.Fatalf("legacy batch_timeout should load: %v", err)
+	}
+	if cfg.Producer.BatchSize != 42 {
+		t.Fatalf("producer.batch_size = %d, want 42", cfg.Producer.BatchSize)
+	}
+}
+
+func TestUnknownProducerFieldStillRejected(t *testing.T) {
+	path := writeTempConfig(t, `
+producer:
+  batch_size: 42
+  batch_timeot: 25ms
+`)
+	_, err := Load(path, noEnv, Overrides{})
+	if err == nil {
+		t.Fatal("expected error for unknown producer field")
+	}
+	if !strings.Contains(err.Error(), "batch_timeot") {
+		t.Fatalf("error should mention unknown producer field, got: %v", err)
+	}
+}
+
 func TestUnknownYAMLFieldRejected(t *testing.T) {
 	path := writeTempConfig(t, `
 broker:
@@ -204,7 +234,6 @@ func TestValidateInvalidConfigs(t *testing.T) {
 		{"sync policy async rejected", func(c *Config) { c.Storage.SyncPolicy = "async" }, "not supported in v1.0"},
 		{"sync policy unknown", func(c *Config) { c.Storage.SyncPolicy = "fast" }, "storage.sync_policy"},
 		{"producer batch size zero", func(c *Config) { c.Producer.BatchSize = 0 }, "producer.batch_size"},
-		{"producer batch timeout zero", func(c *Config) { c.Producer.BatchTimeout = 0 }, "producer.batch_timeout"},
 		{"max poll records zero", func(c *Config) { c.Consumer.MaxPollRecords = 0 }, "consumer.max_poll_records"},
 		{"session timeout zero", func(c *Config) { c.Consumer.SessionTimeout = 0 }, "consumer.session_timeout"},
 		{"visibility timeout zero", func(c *Config) { c.Consumer.VisibilityTimeout = 0 }, "consumer.visibility_timeout"},

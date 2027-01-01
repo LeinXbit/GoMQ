@@ -46,8 +46,44 @@ type StorageConfig struct {
 }
 
 type ProducerConfig struct {
-	BatchSize    int      `yaml:"batch_size"`
-	BatchTimeout Duration `yaml:"batch_timeout"`
+	BatchSize int `yaml:"batch_size"`
+}
+
+// UnmarshalYAML accepts the removed legacy producer.batch_timeout key so
+// existing configuration files keep loading; the value was never wired into
+// the storage writer and is ignored. Unknown producer keys are still rejected
+// even though this type has a custom unmarshaler.
+func (p *ProducerConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.AliasNode && value.Alias != nil {
+		return p.UnmarshalYAML(value.Alias)
+	}
+	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
+		return nil
+	}
+	if value.Kind != yaml.MappingNode {
+		return fmt.Errorf("producer: expected mapping, got kind %d", value.Kind)
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i].Value
+		val := value.Content[i+1]
+		switch key {
+		case "batch_size":
+			var n int
+			if err := val.Decode(&n); err != nil {
+				return err
+			}
+			p.BatchSize = n
+		case "batch_timeout":
+			// Legacy no-op field: validate syntax by decoding, then discard.
+			var d Duration
+			if err := val.Decode(&d); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("field %s not found in type config.ProducerConfig", key)
+		}
+	}
+	return nil
 }
 
 type ConsumerConfig struct {
@@ -92,8 +128,7 @@ func Defaults() Config {
 			SyncPolicy:    "batch",
 		},
 		Producer: ProducerConfig{
-			BatchSize:    100,
-			BatchTimeout: Duration(10 * time.Millisecond),
+			BatchSize: 100,
 		},
 		Consumer: ConsumerConfig{
 			MaxPollRecords:    100,
@@ -241,9 +276,6 @@ func (c *Config) Validate() error {
 	if c.Producer.BatchSize < 1 || c.Producer.BatchSize > 10000 {
 		add("producer.batch_size: must be between 1 and 10000 (got %d)", c.Producer.BatchSize)
 	}
-	if c.Producer.BatchTimeout.Std() <= 0 {
-		add("producer.batch_timeout: must be greater than 0 (got %s)", c.Producer.BatchTimeout)
-	}
 
 	if c.Consumer.MaxPollRecords < 1 || c.Consumer.MaxPollRecords > 10000 {
 		add("consumer.max_poll_records: must be between 1 and 10000 (got %d)", c.Consumer.MaxPollRecords)
@@ -312,8 +344,7 @@ const (
 	envStorageFlushInterval = "GOMQ_STORAGE_FLUSH_INTERVAL"
 	envStorageSyncPolicy    = "GOMQ_STORAGE_SYNC_POLICY"
 
-	envProducerBatchSize    = "GOMQ_PRODUCER_BATCH_SIZE"
-	envProducerBatchTimeout = "GOMQ_PRODUCER_BATCH_TIMEOUT"
+	envProducerBatchSize = "GOMQ_PRODUCER_BATCH_SIZE"
 
 	envConsumerMaxPollRecords    = "GOMQ_CONSUMER_MAX_POLL_RECORDS"
 	envConsumerSessionTimeout    = "GOMQ_CONSUMER_SESSION_TIMEOUT"
@@ -360,7 +391,6 @@ func applyEnv(c *Config, lookup func(string) (string, bool)) error {
 	set(envStorageSyncPolicy, func(v string) error { c.Storage.SyncPolicy = strings.TrimSpace(v); return nil })
 
 	set(envProducerBatchSize, func(v string) (e error) { c.Producer.BatchSize, e = parseInt(v); return })
-	set(envProducerBatchTimeout, func(v string) (e error) { c.Producer.BatchTimeout, e = parseDuration(v); return })
 
 	set(envConsumerMaxPollRecords, func(v string) (e error) { c.Consumer.MaxPollRecords, e = parseInt(v); return })
 	set(envConsumerSessionTimeout, func(v string) (e error) { c.Consumer.SessionTimeout, e = parseDuration(v); return })

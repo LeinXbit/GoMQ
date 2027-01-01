@@ -18,7 +18,6 @@ storage:
 
 producer:
   batch_size: 100
-  batch_timeout: 10ms
 
 consumer:
   max_poll_records: 100
