@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/internal/model"
@@ -27,7 +28,7 @@ type retryEntry struct {
 // Only committed is durable (offsets.log); ownership, in-flight, retry state
 // and out-of-order ACK tracking are rebuilt after restart/disconnect.
 // st.mu serializes operations for this key; consumerMu only guards registry
-// lookups and the offsetsLog pointer.
+// lookups, refs, and the offsetsLog pointer.
 type consumerState struct {
 	mu sync.Mutex
 
@@ -40,6 +41,12 @@ type consumerState struct {
 	ownerSessionID  uint64
 	ownerClientID   string
 	ownerLastActive time.Time
+
+	// refs is guarded by Broker.consumerMu and counts active Fetch/Ack/Nack
+	// operations pinning this state. lastUsed is Unix nanoseconds of the last
+	// acquire/release and is read by the idle-state janitor.
+	refs     int
+	lastUsed atomic.Int64
 }
 
 type consumerStateRef struct {
@@ -103,16 +110,11 @@ func (b *Broker) broadcastConsumer() {
 	b.consumerNotifyMu.Unlock()
 }
 
-// getConsumerState returns the per-key state, loading persisted committed
-// offset when created. The returned state still needs st.mu for field access.
-func (b *Broker) getConsumerState(key consumerKey) *consumerState {
-	st, _ := b.getConsumerStateAndOffsets(key)
-	return st
-}
-
 // getConsumerStateAndOffsets atomically snapshots the state and offsetsLog
 // pointer under the registry lock, then releases the registry lock before the
-// caller locks st.mu.
+// caller locks st.mu. It increments the state's refs so the idle janitor cannot
+// evict it while the caller uses it; the caller must call releaseConsumerState
+// when finished.
 func (b *Broker) getConsumerStateAndOffsets(key consumerKey) (*consumerState, *storage.OffsetsLog) {
 	b.consumerMu.Lock()
 	defer b.consumerMu.Unlock()
@@ -130,7 +132,29 @@ func (b *Broker) getConsumerStateAndOffsets(key consumerKey) (*consumerState, *s
 		}
 		b.consumers[key] = st
 	}
+	st.refs++
+	st.lastUsed.Store(time.Now().UnixNano())
 	return st, b.offsetsLog
+}
+
+func (b *Broker) releaseConsumerState(st *consumerState) {
+	if st == nil {
+		return
+	}
+	b.consumerMu.Lock()
+	if st.refs > 0 {
+		st.refs--
+	}
+	st.lastUsed.Store(time.Now().UnixNano())
+	b.consumerMu.Unlock()
+}
+
+// getConsumerState returns the per-key state with one acquired reference,
+// loading the persisted committed offset when created. The returned state still
+// needs st.mu for field access, and the caller must releaseConsumerState.
+func (b *Broker) getConsumerState(key consumerKey) *consumerState {
+	st, _ := b.getConsumerStateAndOffsets(key)
+	return st
 }
 
 func (b *Broker) offsetsLogSnapshot() *storage.OffsetsLog {
@@ -288,8 +312,8 @@ func (b *Broker) Heartbeat(ctx context.Context) error {
 //     offset is eligible after its backoff; new messages are paused (S6).
 func (b *Broker) Fetch(ctx context.Context, group, topic string, partition int32, maxCount int, maxBytes int64, wait time.Duration) (out FetchOutcome, err error) {
 	start := time.Now()
-	metricGroup := metricGroupLabel(group)
-	metricTopic := metricTopicLabel(topic)
+	metricGroup := b.metricGroupLabel(group)
+	metricTopic := b.metricTopicLabel(topic)
 	defer func() {
 		b.metrics.RecordFetch(metricGroup, metricTopic, partition, len(out.Messages), time.Since(start), err)
 		if b.metrics != nil && err == nil {
@@ -385,6 +409,7 @@ func waitForConsumerChange(ctx context.Context, publishCh, consumerCh <-chan str
 
 func (b *Broker) tryFetch(session sessionIdentity, key consumerKey, p *Partition, maxCount int, maxBytes int64) (FetchOutcome, bool, <-chan struct{}, <-chan struct{}, time.Time, error) {
 	st := b.getConsumerState(key)
+	defer b.releaseConsumerState(st)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -563,8 +588,8 @@ func messageFootprint(m model.Message) int64 {
 // ErrNotPartitionOwner.
 func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, offsets []uint64) (committed uint64, err error) {
 	start := time.Now()
-	metricGroup := metricGroupLabel(group)
-	metricTopic := metricTopicLabel(topic)
+	metricGroup := b.metricGroupLabel(group)
+	metricTopic := b.metricTopicLabel(topic)
 	defer func() {
 		b.metrics.RecordAck(metricGroup, metricTopic, partition, time.Since(start), err)
 	}()
@@ -589,6 +614,7 @@ func (b *Broker) Ack(ctx context.Context, group, topic string, partition int32, 
 	key := consumerKey{group: group, topic: topic, partition: partition}
 
 	st, offsetsLog := b.getConsumerStateAndOffsets(key)
+	defer b.releaseConsumerState(st)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now()

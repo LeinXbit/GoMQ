@@ -180,8 +180,8 @@ func buildDLQMessage(original model.Message, group, topic string, partition int3
 //     the original message can be redelivered and may produce a duplicate DLQ
 //     entry (at-least-once; never lost).
 func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32, offset uint64, errorMessage string) (out NackOutcome, err error) {
-	metricGroup := metricGroupLabel(group)
-	metricTopic := metricTopicLabel(topic)
+	metricGroup := b.metricGroupLabel(group)
+	metricTopic := b.metricTopicLabel(topic)
 	defer func() {
 		if err != nil {
 			b.metrics.RecordNack(metricGroup, metricTopic, partition, false, false, err)
@@ -210,6 +210,7 @@ func (b *Broker) Nack(ctx context.Context, group, topic string, partition int32,
 	key := consumerKey{group: group, topic: topic, partition: partition}
 
 	st, offsetsLog := b.getConsumerStateAndOffsets(key)
+	defer b.releaseConsumerState(st)
 	st.mu.Lock()
 	now := time.Now()
 	if b.purgeStateLocked(st, now) {

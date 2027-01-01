@@ -34,6 +34,17 @@ type Broker struct {
 	consumerNotify   chan struct{}
 	offsetsLog       *storage.OffsetsLog
 
+	// consumerJanitorStop/Done are guarded by b.mu during Start/Shutdown.
+	consumerJanitorStop chan struct{}
+	consumerJanitorDone chan struct{}
+	consumerIdleTTL     time.Duration
+	consumerSweepEvery  time.Duration
+
+	// metricGroupMu guards metricGroups, the bounded set of group label values
+	// allowed to appear as distinct Prometheus labels.
+	metricGroupMu sync.Mutex
+	metricGroups  map[string]struct{}
+
 	metrics *observability.Metrics
 }
 
@@ -52,6 +63,7 @@ func New(cfg config.Config, logger *slog.Logger) (*Broker, error) {
 		topics:         make(map[string]*Topic),
 		consumers:      make(map[consumerKey]*consumerState),
 		consumerNotify: make(chan struct{}),
+		metricGroups:   make(map[string]struct{}),
 	}, nil
 }
 

@@ -58,6 +58,21 @@ func TestMetricsRecordAndSnapshot(t *testing.T) {
 	}
 }
 
+func TestMetricsInvalidPartitionLabel(t *testing.T) {
+	m := NewMetrics()
+	m.RecordPublish("orders", -1, time.Millisecond, nil)
+	m.RecordFetch("g", "orders", 64, 1, time.Millisecond, nil)
+	rec := httptest.NewRecorder()
+	m.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	body := rec.Body.String()
+	if !strings.Contains(body, `partition="_invalid"`) {
+		t.Fatalf("expected invalid partition labels to collapse to _invalid\n%s", body)
+	}
+	if strings.Contains(body, `partition="-1"`) || strings.Contains(body, `partition="64"`) {
+		t.Fatalf("out-of-range partition leaked as numeric label\n%s", body)
+	}
+}
+
 func TestMetricsNilSafe(t *testing.T) {
 	var m *Metrics
 	m.RecordPublish("t", 0, time.Millisecond, nil)

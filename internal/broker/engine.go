@@ -77,10 +77,7 @@ func (b *Broker) PublishMessage(ctx context.Context, topic string, partition int
 // one group-commit request rather than one request per record.
 func (b *Broker) PublishBatch(ctx context.Context, topic string, partition int32, msgs []*model.Message) (outcomes []PublishOutcome, err error) {
 	start := time.Now()
-	metricTopic := topic
-	if model.ValidateUserTopicName(topic) != nil {
-		metricTopic = "_invalid"
-	}
+	metricTopic := b.metricPublishTopicLabel(topic)
 	defer func() {
 		for range msgs {
 			b.metrics.RecordPublish(metricTopic, partition, time.Since(start), err)

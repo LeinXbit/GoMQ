@@ -9,6 +9,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/LeinXbit/GoMQ/internal/model"
 )
 
 var latencyBuckets = []float64{
@@ -154,6 +156,9 @@ func (m *Metrics) Handler() http.Handler {
 }
 
 func partitionLabel(partition int32) string {
+	if partition < 0 || partition >= model.MaxPartitionsPerTopic {
+		return "_invalid"
+	}
 	return strconv.FormatInt(int64(partition), 10)
 }
 

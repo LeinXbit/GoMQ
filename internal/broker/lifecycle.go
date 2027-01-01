@@ -110,10 +110,21 @@ func (b *Broker) Start(ctx context.Context) error {
 			if hw > committed {
 				lag = hw - committed
 			}
-			b.metrics.SetConsumerLag(key.Group, key.Topic, key.Partition, lag)
+			b.metrics.SetConsumerLag(b.metricGroupLabel(key.Group), key.Topic, key.Partition, lag)
 		}
 	}
 	b.log.Info("broker started", "topics", len(topics), "recovery_duration", time.Since(recoveryStart))
+	if b.consumerIdleTTL <= 0 {
+		b.consumerIdleTTL = defaultConsumerIdleTTL
+	}
+	if b.consumerSweepEvery <= 0 {
+		b.consumerSweepEvery = defaultConsumerSweepEvery
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	b.consumerJanitorStop = stop
+	b.consumerJanitorDone = done
+	go b.runConsumerJanitor(stop, done, b.consumerSweepEvery, b.consumerIdleTTL)
 	return nil
 }
 
@@ -157,6 +168,14 @@ func (b *Broker) Shutdown(ctx context.Context) error {
 
 	b.state = StateStopping
 	b.log.Info("broker stopping", "topics", len(b.topics))
+	if b.consumerJanitorStop != nil {
+		close(b.consumerJanitorStop)
+		if b.consumerJanitorDone != nil {
+			<-b.consumerJanitorDone
+		}
+		b.consumerJanitorStop = nil
+		b.consumerJanitorDone = nil
+	}
 
 	var errs []error
 	for name, t := range b.topics {

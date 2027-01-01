@@ -123,16 +123,56 @@ func consumerLag(highWatermark, committed uint64) uint64 {
 	return 0
 }
 
-func metricTopicLabel(topic string) string {
+const (
+	// maxMetricGroupLabels bounds distinct group label values exported to
+	// Prometheus. Requests for additional valid group names share "_other" so
+	// arbitrary client-chosen group strings cannot grow metric cardinality
+	// without bound.
+	maxMetricGroupLabels = 256
+)
+
+// metricTopicLabel maps a requested topic name to a bounded metric label:
+// malformed names collapse to "_invalid", valid names that do not match a
+// registered topic collapse to "_unknown", and existing topics keep their name.
+func (b *Broker) metricTopicLabel(topic string) string {
 	if model.ValidateTopicName(topic) != nil {
 		return "_invalid"
+	}
+	b.mu.RLock()
+	_, exists := b.topics[topic]
+	b.mu.RUnlock()
+	if !exists {
+		return "_unknown"
 	}
 	return topic
 }
 
-func metricGroupLabel(group string) string {
+// metricPublishTopicLabel is metricTopicLabel for publish requests, where
+// internal "__" topics are not user-publishable and map to "_invalid".
+func (b *Broker) metricPublishTopicLabel(topic string) string {
+	if model.ValidateUserTopicName(topic) != nil {
+		return "_invalid"
+	}
+	return b.metricTopicLabel(topic)
+}
+
+// metricGroupLabel bounds group label cardinality while preserving exact names
+// for the first maxMetricGroupLabels valid groups seen by this broker.
+func (b *Broker) metricGroupLabel(group string) string {
 	if model.ValidateGroupName(group) != nil {
 		return "_invalid"
 	}
+	b.metricGroupMu.Lock()
+	defer b.metricGroupMu.Unlock()
+	if b.metricGroups == nil {
+		b.metricGroups = make(map[string]struct{})
+	}
+	if _, ok := b.metricGroups[group]; ok {
+		return group
+	}
+	if len(b.metricGroups) >= maxMetricGroupLabels {
+		return "_other"
+	}
+	b.metricGroups[group] = struct{}{}
 	return group
 }
