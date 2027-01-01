@@ -8,12 +8,19 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/LeinXbit/GoMQ/pkg/client"
 )
 
 const defaultAddr = "127.0.0.1:9092"
+
+var defaultClientIDSeq atomic.Uint64
+
+func uniqueClientID(prefix string) string {
+	return fmt.Sprintf("%s-%d-%d", prefix, os.Getpid(), defaultClientIDSeq.Add(1))
+}
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -53,7 +60,7 @@ func runPing(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gomqctl ping", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", defaultAddr, "broker address host:port")
-	clientID := fs.String("client-id", "gomqctl-ping", "client id")
+	clientID := fs.String("client-id", uniqueClientID("gomqctl-ping"), "client id")
 	timeout := fs.Duration("timeout", 5*time.Second, "dial/operation timeout")
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -89,7 +96,7 @@ func runPublish(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gomqctl publish", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", defaultAddr, "broker address host:port")
-	clientID := fs.String("client-id", "gomqctl-publisher", "client id")
+	clientID := fs.String("client-id", uniqueClientID("gomqctl-publisher"), "client id")
 	topic := fs.String("topic", "", "topic name (required)")
 	partition := fs.Int("partition", -1, "partition id, -1 routes by key/round-robin")
 	key := fs.String("key", "", "message key")
@@ -142,7 +149,7 @@ func runFetch(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("gomqctl fetch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	addr := fs.String("addr", defaultAddr, "broker address host:port")
-	clientID := fs.String("client-id", "gomqctl-consumer", "client id")
+	clientID := fs.String("client-id", uniqueClientID("gomqctl-consumer"), "client id")
 	group := fs.String("group", "gomqctl-group", "consumer group")
 	topic := fs.String("topic", "", "topic name (required)")
 	partition := fs.Int("partition", 0, "partition id")

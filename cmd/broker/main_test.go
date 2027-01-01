@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -14,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/LeinXbit/GoMQ/internal/config"
+	"github.com/LeinXbit/GoMQ/internal/observability"
 	"github.com/LeinXbit/GoMQ/pkg/client"
 )
 
@@ -324,6 +327,35 @@ func TestRunServesManagementAPIAndMetrics(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatalf("broker did not shut down; stdout=%s", stdout.String())
+	}
+}
+
+func TestStartPrometheusServerReportsServeFailure(t *testing.T) {
+	ports := freePorts(t, 1)
+	cfg := config.Defaults()
+	cfg.Broker.Host = "127.0.0.1"
+	cfg.Metrics.Port = ports[0]
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	prom, err := startPrometheusServer(cfg, observability.NewMetrics(), logger)
+	if err != nil {
+		t.Fatalf("startPrometheusServer: %v", err)
+	}
+	defer func() { _ = prom.srv.Close() }()
+	if prom.srv.ReadHeaderTimeout != 5*time.Second || prom.srv.ReadTimeout != 10*time.Second ||
+		prom.srv.WriteTimeout != 10*time.Second || prom.srv.IdleTimeout != 60*time.Second {
+		t.Fatalf("metrics server timeouts = header %v read %v write %v idle %v, want 5s/10s/10s/60s",
+			prom.srv.ReadHeaderTimeout, prom.srv.ReadTimeout, prom.srv.WriteTimeout, prom.srv.IdleTimeout)
+	}
+	if err := prom.ln.Close(); err != nil {
+		t.Fatalf("close metrics listener: %v", err)
+	}
+	select {
+	case err := <-prom.errCh:
+		if err == nil {
+			t.Fatal("metrics Serve error channel delivered nil")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("metrics Serve failure was not reported to errCh")
 	}
 }
 

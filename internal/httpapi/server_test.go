@@ -9,6 +9,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -296,6 +298,112 @@ func TestHTTPAPIStartServeAndShutdown(t *testing.T) {
 	}
 	if err := api.Shutdown(context.Background()); err != nil {
 		t.Fatalf("second api.Shutdown: %v", err)
+	}
+}
+
+func TestHTTPAPIJSONNotFoundAndMethodNotAllowed(t *testing.T) {
+	cfg := newTestConfig(t)
+	b, err := broker.New(cfg, testLogger())
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
+	api, err := httpapi.New(b, nil, observability.NewMetrics(), testLogger())
+	if err != nil {
+		t.Fatalf("httpapi.New: %v", err)
+	}
+	ts := httptest.NewServer(api.Handler())
+	defer ts.Close()
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+		wantCode   string
+		wantAllow  string
+	}{
+		{name: "topics wrong method", method: http.MethodDelete, path: "/api/v1/topics", wantStatus: http.StatusMethodNotAllowed, wantCode: "METHOD_NOT_ALLOWED", wantAllow: "GET, POST"},
+		{name: "health wrong method", method: http.MethodPost, path: "/api/v1/health", wantStatus: http.StatusMethodNotAllowed, wantCode: "METHOD_NOT_ALLOWED", wantAllow: "GET"},
+		{name: "topic detail wrong method", method: http.MethodDelete, path: "/api/v1/topics/orders", wantStatus: http.StatusMethodNotAllowed, wantCode: "METHOD_NOT_ALLOWED", wantAllow: "GET"},
+		{name: "unknown get", method: http.MethodGet, path: "/api/v1/missing", wantStatus: http.StatusNotFound, wantCode: "NOT_FOUND"},
+		{name: "unknown post", method: http.MethodPost, path: "/api/v1/missing", wantStatus: http.StatusNotFound, wantCode: "NOT_FOUND"},
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, ts.URL+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s: %v", tc.method, tc.path, err)
+			}
+			requireContentTypeJSON(t, resp)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, tc.wantStatus)
+			}
+			if tc.wantAllow != "" && resp.Header.Get("Allow") != tc.wantAllow {
+				t.Fatalf("Allow = %q, want %q", resp.Header.Get("Allow"), tc.wantAllow)
+			}
+			body := decodeMap(t, resp)
+			errObj, ok := body["error"].(map[string]any)
+			if !ok || errObj["code"] != tc.wantCode {
+				t.Fatalf("error body = %#v, want code %s", body, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestHTTPAPIInternalErrorDoesNotLeakDetails(t *testing.T) {
+	cfg := newTestConfig(t)
+	b, err := broker.New(cfg, testLogger())
+	if err != nil {
+		t.Fatalf("broker.New: %v", err)
+	}
+	if err := b.Start(context.Background()); err != nil {
+		t.Fatalf("broker.Start: %v", err)
+	}
+	defer func() { _ = b.Shutdown(context.Background()) }()
+	api, err := httpapi.New(b, nil, observability.NewMetrics(), testLogger())
+	if err != nil {
+		t.Fatalf("httpapi.New: %v", err)
+	}
+	ts := httptest.NewServer(api.Handler())
+	defer ts.Close()
+
+	// A regular file where the topic directory should be forces CreateTopic to
+	// fail with a filesystem path in the underlying error.
+	blocker := filepath.Join(cfg.Broker.DataDir, "leak.topic")
+	if err := os.WriteFile(blocker, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("create blocker: %v", err)
+	}
+	resp, err := http.Post(ts.URL+"/api/v1/topics", "application/json", bytes.NewBufferString(`{"name":"leak.topic","partitions":1}`))
+	if err != nil {
+		t.Fatalf("POST topic: %v", err)
+	}
+	defer resp.Body.Close()
+	requireContentTypeJSON(t, resp)
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500; body=%s", resp.StatusCode, raw)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("decode body %q: %v", raw, err)
+	}
+	errObj := body["error"].(map[string]any)
+	if errObj["code"] != "INTERNAL_ERROR" || errObj["message"] != "internal server error" {
+		t.Fatalf("error body = %#v, want generic INTERNAL_ERROR", body)
+	}
+	text := string(raw)
+	for _, forbidden := range []string{cfg.Broker.DataDir, filepath.ToSlash(cfg.Broker.DataDir), "leak.topic", "partition-", "mkdir"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("response leaked internal detail %q: %s", forbidden, text)
+		}
 	}
 }
 

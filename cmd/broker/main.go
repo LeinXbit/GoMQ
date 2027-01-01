@@ -118,9 +118,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	var promSrv *http.Server
+	var prom *prometheusServer
 	if cfg.Metrics.Enabled {
-		promSrv, err = startPrometheusServer(*cfg, metrics, logger)
+		prom, err = startPrometheusServer(*cfg, metrics, logger)
 		if err != nil {
 			fmt.Fprintf(stderr, "gomq-broker: start failed: %v\n", err)
 			_ = apiSrv.Shutdown(context.Background())
@@ -130,19 +130,29 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	<-ctx.Done()
-	logger.Info("shutdown signal received")
+	var promErrCh <-chan error
+	if prom != nil {
+		promErrCh = prom.errCh
+	}
+	failed := false
+	select {
+	case <-ctx.Done():
+		logger.Info("shutdown signal received")
+	case err := <-promErrCh:
+		failed = true
+		logger.Error("metrics server failed", "error", err)
+		fmt.Fprintf(stderr, "gomq-broker: metrics server failed: %v\n", err)
+	}
 
 	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
 
-	failed := false
 	if err := apiSrv.Shutdown(stopCtx); err != nil {
 		fmt.Fprintf(stderr, "gomq-broker: http api shutdown failed: %v\n", err)
 		failed = true
 	}
-	if promSrv != nil {
-		if err := promSrv.Shutdown(stopCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if prom != nil {
+		if err := prom.srv.Shutdown(stopCtx); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintf(stderr, "gomq-broker: metrics server shutdown failed: %v\n", err)
 			failed = true
 		} else {
@@ -164,7 +174,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func startPrometheusServer(cfg config.Config, metrics *observability.Metrics, logger *slog.Logger) (*http.Server, error) {
+type prometheusServer struct {
+	srv   *http.Server
+	ln    net.Listener
+	errCh <-chan error
+}
+
+func startPrometheusServer(cfg config.Config, metrics *observability.Metrics, logger *slog.Logger) (*prometheusServer, error) {
 	addr := net.JoinHostPort(cfg.Broker.Host, strconv.Itoa(cfg.Metrics.Port))
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -173,12 +189,17 @@ func startPrometheusServer(cfg config.Config, metrics *observability.Metrics, lo
 	srv := &http.Server{
 		Handler:           metrics.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
+	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("metrics server serve failed", "error", err)
+			errCh <- err
 		}
 	}()
 	logger.Info("metrics server listening", "addr", ln.Addr().String())
-	return srv, nil
+	return &prometheusServer{srv: srv, ln: ln, errCh: errCh}, nil
 }

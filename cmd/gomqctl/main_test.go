@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,6 +157,45 @@ func TestPingPublishFetchEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(stdout.String(), "committed=0 high_watermark=1 count=1") {
 		t.Fatalf("second fetch stdout = %q, want redelivery count=1 committed=0", stdout.String())
+	}
+}
+
+func TestUniqueClientID(t *testing.T) {
+	a := uniqueClientID("gomqctl-ping")
+	b := uniqueClientID("gomqctl-ping")
+	if a == b {
+		t.Fatalf("uniqueClientID returned duplicate %q", a)
+	}
+	for _, id := range []string{a, b} {
+		if !strings.HasPrefix(id, "gomqctl-ping-") {
+			t.Errorf("client id %q missing expected prefix", id)
+		}
+		if !strings.Contains(id, fmt.Sprintf("-%d-", os.Getpid())) {
+			t.Errorf("client id %q should include pid %d", id, os.Getpid())
+		}
+	}
+}
+
+func TestPingDefaultClientIDsAllowConcurrentRuns(t *testing.T) {
+	addr := startTestBroker(t)
+	const workers = 12
+	var wg sync.WaitGroup
+	failures := make(chan string, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var stdout, stderr bytes.Buffer
+			code := run([]string{"ping", "-addr", addr}, &stdout, &stderr)
+			if code != 0 || !strings.Contains(stdout.String(), "PONG") {
+				failures <- fmt.Sprintf("code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for failure := range failures {
+		t.Errorf("concurrent default-ID ping failed: %s", failure)
 	}
 }
 

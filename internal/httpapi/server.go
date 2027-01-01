@@ -23,6 +23,13 @@ import (
 
 const maxRequestBodyBytes = 1 << 20
 
+const (
+	httpReadHeaderTimeout = 5 * time.Second
+	httpReadTimeout       = 10 * time.Second
+	httpWriteTimeout      = 10 * time.Second
+	httpIdleTimeout       = 60 * time.Second
+)
+
 // Server serves the HTTP management API on broker.host:broker.http_port.
 type Server struct {
 	broker  *broker.Broker
@@ -53,14 +60,45 @@ func New(b *broker.Broker, netSrv *network.Server, metrics *observability.Metric
 		log:     logger.With("component", "httpapi"),
 		mux:     http.NewServeMux(),
 	}
-	s.mux.HandleFunc("GET /api/v1/health", s.handleHealth)
-	s.mux.HandleFunc("GET /api/v1/brokers", s.handleBrokers)
-	s.mux.HandleFunc("POST /api/v1/topics", s.handleCreateTopic)
-	s.mux.HandleFunc("GET /api/v1/topics", s.handleListTopics)
-	s.mux.HandleFunc("GET /api/v1/topics/{name}", s.handleGetTopic)
-	s.mux.HandleFunc("GET /api/v1/consumers", s.handleConsumers)
-	s.mux.HandleFunc("GET /api/v1/metrics", s.handleMetrics)
+	s.mux.HandleFunc("/api/v1/health", allowMethod(http.MethodGet, s.handleHealth))
+	s.mux.HandleFunc("/api/v1/brokers", allowMethod(http.MethodGet, s.handleBrokers))
+	s.mux.HandleFunc("/api/v1/topics", s.handleTopics)
+	s.mux.HandleFunc("/api/v1/topics/{name}", allowMethod(http.MethodGet, s.handleGetTopic))
+	s.mux.HandleFunc("/api/v1/consumers", allowMethod(http.MethodGet, s.handleConsumers))
+	s.mux.HandleFunc("/api/v1/metrics", allowMethod(http.MethodGet, s.handleMetrics))
+	s.mux.HandleFunc("/", handleNotFound)
 	return s, nil
+}
+
+func (s *Server) handleTopics(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.handleListTopics(w, r)
+	case http.MethodPost:
+		s.handleCreateTopic(w, r)
+	default:
+		writeMethodNotAllowed(w, r, "GET, POST")
+	}
+}
+
+func allowMethod(method string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			writeMethodNotAllowed(w, r, method)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeMethodNotAllowed(w http.ResponseWriter, r *http.Request, allowed string) {
+	w.Header().Set("Allow", allowed)
+	writeError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED",
+		fmt.Sprintf("method %s is not allowed (allowed: %s)", r.Method, allowed))
+}
+
+func handleNotFound(w http.ResponseWriter, r *http.Request) {
+	writeError(w, http.StatusNotFound, "NOT_FOUND", "endpoint not found")
 }
 
 // Handler returns the HTTP handler, useful for in-process tests.
@@ -87,7 +125,10 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	srv := &http.Server{
 		Handler:           s.Handler(),
-		ReadHeaderTimeout: 5 * time.Second,
+		ReadHeaderTimeout: httpReadHeaderTimeout,
+		ReadTimeout:       httpReadTimeout,
+		WriteTimeout:      httpWriteTimeout,
+		IdleTimeout:       httpIdleTimeout,
 	}
 	s.ln = ln
 	s.httpSrv = srv
@@ -257,7 +298,8 @@ func (s *Server) handleCreateTopic(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, broker.ErrBrokerNotRunning):
 			writeError(w, http.StatusServiceUnavailable, "BROKER_NOT_RUNNING", err.Error())
 		default:
-			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", err.Error())
+			s.log.Error("create topic failed", "topic", req.Name, "error", err)
+			writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "internal server error")
 		}
 		return
 	}
