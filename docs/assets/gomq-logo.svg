@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="280" viewBox="0 0 1280 280" role="img" aria-labelledby="gomq-logo-title gomq-logo-desc">
+  <title id="gomq-logo-title">GoMQ — 轻量级消息中间件</title>
+  <desc id="gomq-logo-desc">GoMQ 标志：分片日志与提交位点图形，旁注“轻量级消息中间件，单节点、可解释、可验证”。</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0a1d18"/>
+      <stop offset="58%" stop-color="#0f2d25"/>
+      <stop offset="100%" stop-color="#123b30"/>
+    </linearGradient>
+    <linearGradient id="markBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#17a28f"/>
+      <stop offset="100%" stop-color="#0c6b60"/>
+    </linearGradient>
+    <linearGradient id="wordMq" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#f6d98a"/>
+      <stop offset="100%" stop-color="#eebd57"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#8fd8c7" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="8" stdDeviation="12" flood-color="#020b08" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+
+  <!-- 背景 -->
+  <rect width="1280" height="280" rx="30" fill="url(#bg)"/>
+  <rect width="1280" height="280" rx="30" fill="url(#grid)"/>
+  <rect x="1" y="1" width="1278" height="278" rx="29" fill="none" stroke="#8ad7c5" stroke-opacity="0.18" stroke-width="2"/>
+
+  <!-- 左侧图形标：分片日志 + 连续位点 -->
+  <g filter="url(#softShadow)">
+    <rect x="52" y="58" width="164" height="164" rx="40" fill="url(#markBg)"/>
+    <rect x="53" y="59" width="162" height="162" rx="39" fill="none" stroke="#d3fff5" stroke-opacity="0.26" stroke-width="2"/>
+  </g>
+  <g>
+    <!-- 日志轨道 -->
+    <path d="M88 99 H154" stroke="#d8fff6" stroke-opacity="0.32" stroke-width="5" stroke-linecap="round"/>
+    <path d="M88 132 H178" stroke="#d8fff6" stroke-opacity="0.32" stroke-width="5" stroke-linecap="round"/>
+    <path d="M88 165 H142" stroke="#d8fff6" stroke-opacity="0.32" stroke-width="5" stroke-linecap="round"/>
+    <!-- 三条日志记录 -->
+    <rect x="88" y="88" width="66" height="16" rx="8" fill="#f7f1df"/>
+    <rect x="88" y="121" width="92" height="16" rx="8" fill="#ffffff"/>
+    <rect x="88" y="154" width="52" height="16" rx="8" fill="#f7f1df"/>
+    <!-- 已提交位点：金色圆点与推进箭头 -->
+    <circle cx="182" cy="129" r="9" fill="#f1c45c" stroke="#0c6b60" stroke-width="3"/>
+    <path d="M168 183 l10 10 l17 -20" fill="none" stroke="#f1c45c" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <!-- 位点标尺刻度 -->
+    <path d="M190 103 v52" stroke="#c9fff3" stroke-opacity="0.42" stroke-width="3" stroke-linecap="round" stroke-dasharray="2 11"/>
+  </g>
+
+  <!-- 主字标 -->
+  <text x="254" y="146" font-family="'Segoe UI', 'Helvetica Neue', Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="104" font-weight="800" letter-spacing="-2">
+    <tspan fill="#ffffff">Go</tspan><tspan fill="url(#wordMq)">MQ</tspan>
+  </text>
+  <text x="260" y="198" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif" font-size="28" font-weight="600" letter-spacing="7" fill="#b9dfd3">轻量级消息中间件</text>
+
+  <!-- 右侧说明 -->
+  <g>
+    <path d="M846 86 V194" stroke="#f1c45c" stroke-opacity="0.7" stroke-width="3" stroke-linecap="round"/>
+    <text x="872" y="107" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif" font-size="23" font-weight="600" fill="#eefaf6">单节点 · 可解释 · 可验证</text>
+    <text x="872" y="142" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', 'Segoe UI', sans-serif" font-size="18" fill="#9fcbbd">TCP 数据面 / HTTP 控制面</text>
+    <g font-family="'Cascadia Mono', 'SFMono-Regular', Consolas, monospace" font-size="15" fill="#c8e9df">
+      <rect x="872" y="164" width="82" height="32" rx="16" fill="#154d40" stroke="#7ad0bd" stroke-opacity="0.35"/>
+      <text x="913" y="185" text-anchor="middle">WAL</text>
+      <rect x="966" y="164" width="112" height="32" rx="16" fill="#154d40" stroke="#7ad0bd" stroke-opacity="0.35"/>
+      <text x="1022" y="185" text-anchor="middle">OFFSET</text>
+      <rect x="1090" y="164" width="74" height="32" rx="16" fill="#154d40" stroke="#7ad0bd" stroke-opacity="0.35"/>
+      <text x="1127" y="185" text-anchor="middle">ACK</text>
+    </g>
+  </g>
+</svg>
